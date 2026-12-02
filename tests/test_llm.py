@@ -115,3 +115,15 @@ def test_interrupted_request_halts_client():
             with pytest.raises(LLMRequestUncertain):
                 model.evaluate("sys", "usr")
     assert len(calls) == 1
+
+
+def test_gateway_timeout_halts_client(respx_mock):
+    route = respx_mock.post("https://llm.test/v1/chat/completions").respond(504)
+    model = OpenAICompatibleClient("https://llm.test/v1", "default")
+    try:
+        for _ in range(2):
+            with pytest.raises(LLMRequestUncertain):
+                model.evaluate("sys", "usr")
+        assert route.call_count == 1
+    finally:
+        model.close()

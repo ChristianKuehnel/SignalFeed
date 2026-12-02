@@ -139,7 +139,14 @@ class OpenAICompatibleClient:
                 },
             )
             resp.raise_for_status()
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError) as exc:
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {408, 502, 504}:
+                raise LLMRequestUncertain(
+                    f"model request returned HTTP {exc.response.status_code}; "
+                    "verify llama.cpp is idle before restarting SignalFeed"
+                ) from exc
+            raise LLMError(f"model request failed: {exc}") from exc
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             raise LLMError(f"model request failed: {exc}") from exc
         except httpx.RequestError as exc:
             raise LLMRequestUncertain(
