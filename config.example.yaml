@@ -1,0 +1,43 @@
+# SignalFeed example configuration.
+# Copy to config.yaml and replace the example URL with an RSS or Atom feed.
+# Keep API keys and other secrets in environment variables, not in this file.
+
+global_config:
+  # Only items marked for inclusion with a score at or above this value
+  # are published. Scores range from 1 to 10.
+  min_relevance_score: 7
+  target_language: "de"
+  feeds:
+    curated_news:
+      title: "Kuratierte Nachrichten"
+      description: "Relevante Meldungen und Analysen aus ausgewählten Quellen"
+      output_filename: "feed_curated.xml"
+
+  base_system_prompt: |
+    Bewerte jeden Artikel nach den quellenbezogenen Kriterien. Vergib einen
+    ganzzahligen Relevanzwert von 1 bis 10. Setze „keep“ nur dann auf true,
+    wenn der Artikel die Kriterien erfüllt. Erfinde keine Fakten.
+    Antworte ausschließlich mit einem JSON-Objekt wie in diesem Beispiel:
+    {
+      "keep": true,
+      "score": 8,
+      "title_de": "Prägnanter deutscher Titel",
+      "summary_markdown": "- Wichtigste Aussagen in Stichpunkten",
+      "why_it_matters": "Ein Satz zur konkreten Relevanz."
+    }
+
+sources:
+  - id: example_news
+    name: "Beispiel-Nachrichtenquelle"
+    url: "https://example.com/feed.xml"
+    type: "rss"
+    # Must match a key under global_config.feeds.
+    target_feed: "curated_news"
+    fetch_full_text: false
+    # Regular expressions matched against article titles; use [] to disable.
+    exclude_title_patterns:
+      - '^Anzeige:'
+    prompt: |
+      Behalte Beiträge, die eine konkrete Änderung, einen neuen Befund oder
+      eine längerfristige Entwicklung erklären. Ignoriere reine Werbung und
+      Meldungen, die keine neuen Informationen enthalten.
