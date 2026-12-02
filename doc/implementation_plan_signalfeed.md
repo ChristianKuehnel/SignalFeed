@@ -1,0 +1,46 @@
+# SignalFeed implementation plan
+
+This plan records the agreed first delivery. Where it differs from the original
+[PRD](product_requirements_document_signalfeed.md) or
+[architecture draft](architecture_document_signalfeed.md), this plan defines the MVP.
+
+## Decisions
+
+- Python 3.12+, SQLite, one process, one instance per state directory. Deploy
+  under rootless Podman with a read-only config mount and persistent data/output.
+- Input is RSS or Atom. An external RSS-Bridge URL is just another feed.
+  Extracting article text from linked pages is optional; fall back to the feed
+  excerpt. Discovering articles on feedless websites is out of scope.
+- Use `config.yaml`, default `/config/config.yaml` in the container. Load and
+  validate on each cycle; a broken edit keeps the last valid configuration.
+- Send a bounded article excerpt/full text to a local Qwen 3.8 27B via
+  llama.cpp's OpenAI-compatible Chat Completions API. Start with one call per
+  article for scoring, inclusion, urgency and a German summary. Validate the
+  response. Transient failures leave the article eligible for a later poll.
+  Endpoint and model ID are local environment settings, not repository defaults.
+- Poll every 30 minutes by default. After passing relevance filtering, publish
+  urgent items at the end of that cycle. An item is urgent only if the source
+  describes a concrete impact now or within 24 hours (e.g. a closure, strike,
+  outage or imminent deadline). No urgency merely because a story is recent.
+  Release standard entries in the daily digest at 07:00 in the configured time
+  zone, or on the first successful cycle after that time. A missed digest catches
+  up on startup. A source outage must not delay entries already in SQLite.
+- Produce one RSS 2.0 feed per target; keep at most 100 entries from the last
+  seven days (both limits configurable). Retain minimal deduplication state
+  after pruning old summaries. No trend synthesis, UI, accounts or direct
+  Nextcloud API integration.
+
+## Implementation and verification
+
+1. Validate YAML and runtime settings; add a sample deployment environment.
+2. Implement RSS/Atom polling, title filters, optional full text and SQLite
+   deduplication by normalized URL or source-scoped GUID per target feed.
+3. Implement Chat Completions, schema validation and priority assignment.
+4. Persist publication state, generate RSS atomically and serve it over HTTP.
+5. Add automated tests with fixture feeds, a fake model, a deterministic clock,
+   real SQLite and an HTTP smoke test. Build a non-root container and document
+   deployment, including the private HTTP endpoint opt-in.
+6. Manual acceptance: run the container with rootless Podman, use the model ID
+   from the actual llama.cpp server, subscribe to both feeds in Nextcloud News,
+   and confirm feed updates in an iOS client. Nextcloud's own polling interval
+   and iOS sync add latency; urgent RSS publication is not a push notification.
