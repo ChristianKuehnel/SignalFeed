@@ -17,10 +17,16 @@ global_config:
     Bewerte jeden Artikel nach den quellenbezogenen Kriterien. Vergib einen
     ganzzahligen Relevanzwert von 1 bis 10. Setze „keep“ nur dann auf true,
     wenn der Artikel die Kriterien erfüllt. Erfinde keine Fakten.
+    Setze „urgent“ nur auf true, wenn der Artikel eine konkrete Auswirkung auf
+    jetzt oder die nächsten 24 Stunden beschreibt, z. B. eine Sperrung, einen
+    Streik, einen Stromausfall oder eine unmittelbar bevorstehende Deadline.
+    Reine Aktualität oder eine gewöhnliche Veranstaltung rechtfertigen kein
+    urgent.
     Antworte ausschließlich mit einem JSON-Objekt wie in diesem Beispiel:
     {
       "keep": true,
       "score": 8,
+      "urgent": false,
       "title_de": "Prägnanter deutscher Titel",
       "summary_markdown": "- Wichtigste Aussagen in Stichpunkten",
       "why_it_matters": "Ein Satz zur konkreten Relevanz."

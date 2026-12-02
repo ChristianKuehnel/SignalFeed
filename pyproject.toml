@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signalfeed"
+version = "0.1.0"
+description = "Self-hosted service that turns noisy news streams into focused, curated RSS feeds using an LLM."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "httpx>=0.28.1,<1",
+  "feedparser>=6.0.12,<7",
+  "PyYAML>=6.0.2,<7",
+  "pydantic>=2.10,<3",
+  "trafilatura>=2.0,<3",
+  "markdown-it-py>=3,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "respx>=0.21"]
+
+[project.scripts]
+signalfeed = "signalfeed.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

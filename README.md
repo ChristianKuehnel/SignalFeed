@@ -12,12 +12,53 @@ Reader-native output: Serves clean, curated RSS/Atom XML feeds ready for any sta
 
 ## Project status
 
-SignalFeed is in the design phase; this repository does not yet contain a runnable service.
-See the [product requirements](doc/product_requirements_document_signalfeed.md) for the planned behavior and the [architecture document](doc/architecture_document_signalfeed.md) for the proposed design.
+The first implementation reads RSS/Atom, classifies and summarizes articles
+with a local OpenAI-compatible model, and serves RSS 2.0. Urgent items appear
+after polling; other entries wait for the daily digest.
+See the [implementation plan](doc/implementation_plan_signalfeed.md) for scope
+and the [architecture draft](doc/architecture_document_signalfeed.md) for background.
 
 ## Configuration template
 
 Copy [config.example.yaml](config.example.yaml) to `config.yaml` if you do not already have a local copy. Replace the placeholder feed URL and adapt the output feed and filtering rules to your needs. `config.yaml` is ignored by Git; keep credentials in environment variables.
+
+## Run with rootless Podman
+
+1. Copy [.env.example](.env.example) to `.env`. Set `LLM_BASE_URL` to the
+   llama.cpp API base (ending in `/v1`), `LLM_MODEL` to its model ID, and
+   `TIMEZONE` to your IANA time zone. If the private endpoint uses plain HTTP,
+   set `LLM_ALLOW_HTTP=1`. For Nextcloud, optionally set `PUBLIC_BASE_URL` to
+   the feed service URL reachable by the Nextcloud server.
+2. Build and start the service:
+
+   ```sh
+   mkdir -p data output
+   podman build --format docker -t signalfeed .
+   podman run --name signalfeed --userns=keep-id --stop-timeout 630 --env-file .env \
+     -p 127.0.0.1:8080:8080 \
+     -v "$PWD/config.yaml:/config/config.yaml:ro,Z" \
+     -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" signalfeed
+   ```
+
+3. Open `http://localhost:8080/` for the feed paths. If Nextcloud runs on
+   another host or in another network namespace, route those paths through
+   your private network or an HTTPS reverse proxy that Nextcloud can reach.
+   Subscribe in Nextcloud News, then sync your iOS client. Nextcloud's polling
+   and iOS sync can add delay.
+
+Model requests are strictly sequential. Do not start a second worker against
+the same llama.cpp server. If a request is interrupted, SignalFeed stops;
+check that llama.cpp is idle before restarting. Avoid automatic restart
+policies that would bypass this check. When stopping the container, allow at
+least the configured `LLM_TIMEOUT_SECONDS` for the current request to end.
+
+## Development
+
+```sh
+python -m pip install -e '.[dev]'
+python -m pytest
+signalfeed check-config
+```
 
 ## Contributing
 

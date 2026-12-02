@@ -17,9 +17,13 @@ This plan records the agreed first delivery. Where it differs from the original
   llama.cpp's OpenAI-compatible Chat Completions API. Start with one call per
   article for scoring, inclusion, urgency and a German summary. Validate the
   response. Transient failures leave the article eligible for a later poll.
-  Endpoint and model ID are local environment settings, not repository defaults.
+  Endpoint and model ID are local environment settings. Send exactly one
+  model request at a time; the next request waits for the response. A process
+  lock prevents a second worker from sharing the same data directory. On an
+  interrupted in-flight request, stop rather than risk overlapping work on
+  llama.cpp. Run only one SignalFeed instance per model server.
 - Poll every 30 minutes by default. After passing relevance filtering, publish
-  urgent items at the end of that cycle. An item is urgent only if the source
+  urgent items as soon as they are classified. An item is urgent only if the source
   describes a concrete impact now or within 24 hours (e.g. a closure, strike,
   outage or imminent deadline). No urgency merely because a story is recent.
   Release standard entries in the daily digest at 07:00 in the configured time

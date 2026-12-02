@@ -1,5 +1,7 @@
 # do not upload the local config file
 config.yaml
+/data/
+/output/
 
 
 # ---- generic GitHub generated ---------

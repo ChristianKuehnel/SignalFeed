@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from conftest import ARTICLE_HTML, FakeLLM, RSS_FEED, ev
+from signalfeed.config import AppConfig, SourceDefinition
+from signalfeed.db import Database
+from signalfeed.feeds import items_from_source
+from signalfeed.llm import LLMError
+from signalfeed.pipeline import Pipeline
+import respx
+
+
+def feed_config(fetch_full_text=False):
+    return AppConfig.model_validate(
+        {
+            "global_config": {
+                "min_relevance_score": 7,
+                "target_language": "de",
+                "feeds": {
+                    "makro": {
+                        "title": "Makro", "description": "d",
+                        "output_filename": "feed_makro.xml",
+                    }
+                },
+                "base_system_prompt": "base prompt",
+            },
+            "sources": [
+                {
+                    "id": "src", "name": "Source",
+                    "url": "https://news.example.com/rss", "type": "rss",
+                    "target_feed": "makro", "fetch_full_text": fetch_full_text,
+                    "exclude_title_patterns": ["\\[heise\\+\\]"],
+                    "prompt": "source prompt",
+                }
+            ],
+        }
+    )
+
+
+def make(settings, config, db, llm, http, clock):
+    return Pipeline(settings, config, db, llm, http, now_fn=clock)
+
+
+def third_dedup(config):
+    items = items_from_source(config.sources[0], RSS_FEED.encode())
+    return [i.dedup_key for i in items if i.title.startswith("[heise+]")][0]
+
+
+def test_first_cycle_registers_excludes_and_evaluates(settings, db, http, clock):
+    config = feed_config()
+    llm = FakeLLM([ev(urgent=False, score=8), ev(urgent=True, score=9)])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        summary = make(settings, config, db, llm, http, clock).run_cycle()
+
+    assert summary.new_items == 2
+    assert summary.excluded == 1
+    assert summary.evaluated == 2
+    assert summary.kept == 2
+    assert summary.failed == 0
+    # excluded item is never stored
+    assert not db.article_exists(third_dedup(config))
+    # prompt composition: base system + source prompt + title + teaser
+    sys_prompt, user_prompt = llm.calls[0]
+    assert sys_prompt.startswith("base prompt\n")
+    assert "source prompt" in user_prompt
+    assert "Article one" in user_prompt
+    assert "Teaser one" in user_prompt
+
+
+def test_restart_does_not_reinvoke_model(settings, db, http, clock):
+    config = feed_config()
+    first = FakeLLM([ev(), ev()])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        make(settings, config, db, first, http, clock).run_cycle()
+        assert len(first.calls) == 2
+
+    second = FakeLLM([])
+    reopened = Database(db.path)
+    try:
+        with respx.mock:
+            respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+            make(settings, config, reopened, second, http, clock).run_cycle()
+            assert second.calls == []  # no model calls for already-evaluated items
+    finally:
+        reopened.close()
+
+
+def test_urgent_published_immediately_standard_waits_for_next_slot(
+    settings, db, http, clock
+):
+    config = feed_config()
+    # Cycle 1 at 12:00 UTC (13:00 Madrid) -> digest slot is due, both publish.
+    first = FakeLLM([ev(urgent=False, score=8), ev(urgent=True, score=9)])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        s1 = make(settings, config, db, first, http, clock).run_cycle()
+    assert s1.urgent_published >= 1
+    assert s1.digest_published >= 1
+
+    # A new standard item appears on the next poll, same day (slot consumed).
+    clock.advance(hours=1)  # 13:00 UTC
+    new_item = (
+        "<item><title>Article four standard</title>"
+        "<link>https://news.example.com/a/four</link>"
+        "<guid>four-guid</guid><pubDate>Wed, 02 Dec 2026 12:00:00 GMT</pubDate>"
+        "<description>Teaser four</description></item>"
+    )
+    feed2 = RSS_FEED.replace("</channel></rss>", new_item + "</channel></rss>")
+    second = FakeLLM([ev(urgent=False, score=8)])  # only the new item
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=feed2)
+        s2 = make(settings, config, db, second, http, clock).run_cycle()
+    # the new standard item is kept but NOT published yet (slot already used)
+    four = [i for i in items_from_source(config.sources[0], feed2.encode())
+            if i.title.startswith("Article four")][0]
+    assert db.status_of(four.dedup_key) == "evaluated"
+    assert db.published_at_feed_of(four.dedup_key) is None
+    assert s2.urgent_published == 0
+
+    # Cross the midnight/07:00 boundary -> next slot, digest releases it.
+    clock.advance(hours=16)  # ~05:00 UTC next day -> 06:00 Madrid (pre-digest)
+    third = FakeLLM([])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=feed2)
+        make(settings, config, db, third, http, clock).run_cycle()
+    # Still before 07:00 local, so the new slot is not yet due.
+    assert db.published_at_feed_of(four.dedup_key) is None
+
+    clock.advance(hours=2)  # 07:00 UTC -> 08:00 Madrid, slot due
+    fourth = FakeLLM([])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=feed2)
+        s4 = make(settings, config, db, fourth, http, clock).run_cycle()
+    assert db.published_at_feed_of(four.dedup_key) is not None
+    assert s4.digest_published >= 1
+
+
+def test_failed_item_is_retried_next_cycle(settings, db, http, clock):
+    config = feed_config()
+    one = FakeLLM([LLMError("boom"), ev(urgent=False, score=8)])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        s1 = make(settings, config, db, one, http, clock).run_cycle()
+    assert s1.failed == 1
+    assert s1.evaluated == 1  # only "two" succeeded
+
+    clock.advance(minutes=30)
+    retry = FakeLLM([ev(urgent=False, score=8)])  # only "one" is retried
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        s2 = make(settings, config, db, retry, http, clock).run_cycle()
+    assert s2.failed == 0
+    assert len(retry.calls) == 1  # "one" again; "two" was already evaluated
+
+
+def test_unknown_target_feed_is_reported(settings, db, http, clock):
+    config = feed_config()
+    config.sources[0] = SourceDefinition(
+        id="src", name="Source", url="https://news.example.com/rss",
+        target_feed="missing",
+    )
+    llm = FakeLLM([])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        summary = make(settings, config, db, llm, http, clock).run_cycle()
+    assert any("missing" in e for e in summary.errors)
+    assert summary.new_items == 0
+
+
+def test_low_score_does_not_publish_even_if_marked_urgent(settings, db, http, clock):
+    llm = FakeLLM([ev(score=4, urgent=True), ev(score=8, urgent=True)])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        summary = make(settings, feed_config(), db, llm, http, clock).run_cycle()
+    assert summary.urgent_published == 1
+    assert summary.digest_published == 0
+    rss = (settings.output_dir / "feed_makro.xml").read_text()
+    assert "/a/two" in rss and "/a/one" not in rss
+
+
+def test_duplicate_url_across_sources_is_not_evaluated_twice(settings, db, http, clock):
+    config = feed_config()
+    config.sources.append(config.sources[0].model_copy(update={
+        "id": "secondary", "url": "https://news.example.com/second",
+    }))
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        respx.get("https://news.example.com/second").respond(
+            200, content=RSS_FEED.replace("/a/one", "/a/one?utm_source=other"))
+        llm = FakeLLM([ev(), ev()])
+        summary = make(settings, config, db, llm, http, clock).run_cycle()
+    assert summary.evaluated == summary.duplicates == 2
+
+
+def test_full_text_and_paywall_fallback(settings, db, http, clock):
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        respx.get("https://news.example.com/a/one").respond(200, content=ARTICLE_HTML)
+        respx.get("https://news.example.com/a/two").respond(403)
+        llm = FakeLLM([ev(), ev()])
+        make(settings, feed_config(fetch_full_text=True), db, llm, http, clock).run_cycle()
+    assert "extracted main body" in llm.calls[0][1]
+    assert "Teaser two" in llm.calls[1][1]
