@@ -13,7 +13,7 @@ Reader-native output: Serves clean, curated RSS/Atom XML feeds ready for any sta
 ## Project status
 
 SignalFeed is in the design phase; this repository does not yet contain a runnable service.
-See the [product requirements](doc/product_requirements_document_signalfeed.md) for the planned behavior.
+See the [product requirements](doc/product_requirements_document_signalfeed.md) for the planned behavior and the [architecture document](doc/architecture_document_signalfeed.md) for the proposed design.
 
 ## Configuration template
 
