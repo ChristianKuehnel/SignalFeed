@@ -24,20 +24,35 @@ Copy [config.example.yaml](config.example.yaml) to `config.yaml` if you do not a
 
 ## Run with rootless Podman
 
-1. Copy [.env.example](.env.example) to `.env`. Set `LLM_BASE_URL` to the
+The [SignalFeed container](https://github.com/ChristianKuehnel/SignalFeed/pkgs/container/signalfeed)
+is built for Linux x86-64 by GitHub Actions on pushes to `main`. No local build
+is needed. Use `:latest` for the latest published build or `:sha-<full-commit-sha>`
+to pin a specific main-branch build.
+
+1. Download the example files into your deployment directory if you don't
+   already have a `config.yaml` and `.env`:
+
+   ```sh
+   base=https://raw.githubusercontent.com/ChristianKuehnel/SignalFeed/main
+   curl -fsSL "$base/config.example.yaml" -o config.yaml
+   curl -fsSL "$base/.env.example" -o .env
+   ```
+
+   Edit `config.yaml` as described above. In `.env`, set `LLM_BASE_URL` to the
    llama.cpp API base (ending in `/v1`), `LLM_MODEL` to its model ID, and
    `TIMEZONE` to your IANA time zone. If the private endpoint uses plain HTTP,
    set `LLM_ALLOW_HTTP=1`. For Nextcloud, optionally set `PUBLIC_BASE_URL` to
    the feed service URL reachable by the Nextcloud server.
-2. Build and start the service:
+2. Pull the image and start the service:
 
    ```sh
    mkdir -p data output
-   podman build --format docker -t signalfeed .
+   podman pull ghcr.io/christiankuehnel/signalfeed:latest
    podman run --name signalfeed --userns=keep-id --stop-timeout 630 --env-file .env \
      -p 127.0.0.1:8080:8080 \
      -v "$PWD/config.yaml:/config/config.yaml:ro,Z" \
-     -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" signalfeed
+     -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" \
+     ghcr.io/christiankuehnel/signalfeed:latest
    ```
 
 3. Open `http://localhost:8080/` for the feed paths. If Nextcloud runs on
@@ -45,6 +60,10 @@ Copy [config.example.yaml](config.example.yaml) to `config.yaml` if you do not a
    your private network or an HTTPS reverse proxy that Nextcloud can reach.
    Subscribe in Nextcloud News, then sync your iOS client. Nextcloud's polling
    and iOS sync can add delay.
+
+If GHCR denies an anonymous pull, the package owner must make the package
+public in its GitHub package settings, or you can sign in with `podman login
+ghcr.io` using credentials that can read the package.
 
 Model requests are strictly sequential. Do not start a second worker against
 the same llama.cpp server. If a request is interrupted, SignalFeed stops;
