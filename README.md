@@ -25,9 +25,10 @@ Copy [config.example.yaml](config.example.yaml) to `config.yaml` if you do not a
 ## Run with rootless Podman
 
 The [SignalFeed container](https://github.com/ChristianKuehnel/SignalFeed/pkgs/container/signalfeed)
-is built for Linux x86-64 by GitHub Actions on pushes to `main`. No local build
-is needed. Use `:latest` for the latest published build or `:sha-<full-commit-sha>`
-to pin a specific main-branch build.
+is built for Linux x86-64 by GitHub Actions. No local build is needed.
+Use `:v0.1.0` to pin the [first release](https://github.com/ChristianKuehnel/SignalFeed/releases/tag/v0.1.0),
+`:latest` to follow `main`, or `:sha-<full-commit-sha>` to pin a specific
+main-branch build.
 
 1. Download the example files into your deployment directory if you don't
    already have a `config.yaml` and `.env`:
@@ -47,12 +48,12 @@ to pin a specific main-branch build.
 
    ```sh
    mkdir -p data output
-   podman pull ghcr.io/christiankuehnel/signalfeed:latest
+   podman pull ghcr.io/christiankuehnel/signalfeed:v0.1.0
    podman run --name signalfeed --userns=keep-id --stop-timeout 630 --env-file .env \
      -p 127.0.0.1:8080:8080 \
      -v "$PWD/config.yaml:/config/config.yaml:ro,Z" \
      -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" \
-     ghcr.io/christiankuehnel/signalfeed:latest
+     ghcr.io/christiankuehnel/signalfeed:v0.1.0
    ```
 
 3. Open `http://localhost:8080/` for the feed paths. If Nextcloud runs on
