@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
@@ -14,6 +15,7 @@ from .config import AppConfig, Settings
 from .db import Database
 from .feeds import (
     FeedItem,
+    RequestPacer,
     SourceError,
     fetch_feed,
     fetch_full_text,
@@ -76,6 +78,7 @@ class Pipeline:
         http_client,
         now_fn: Callable[[], datetime] | None = None,
         stopping: Callable[[], bool] | None = None,
+        pacer: RequestPacer | None = None,
     ) -> None:
         self.settings = settings
         self.config = app_config
@@ -84,7 +87,9 @@ class Pipeline:
         self.http = http_client
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.stopping = stopping or (lambda: False)
+        self.pacer = pacer or RequestPacer(settings.source_request_delay_seconds)
         self.filters = app_config.compiled_filters()
+        self.sources = {(s.id, s.target_feed): s for s in app_config.sources}
 
     def _now(self) -> datetime:
         value = self.now_fn()
@@ -92,14 +97,13 @@ class Pipeline:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
 
-    def run_cycle(self) -> CycleSummary:
+    def collect(self) -> CycleSummary:
         now = self._now()
         summary = CycleSummary()
         feed_names = self.config.feed_names()
         seen_keys: set[str] = set()
         cutoff = now - timedelta(days=self.settings.retention_days)
 
-        # All evaluations block until their response arrives; never fan out.
         for source in self.config.sources:
             if self.stopping():
                 break
@@ -110,7 +114,7 @@ class Pipeline:
                 continue
             patterns = self.filters.get(source.id, [])
             try:
-                raw, feed_url = fetch_feed(self.http, source, self.settings.user_agent)
+                raw, feed_url = fetch_feed(self.http, source, self.settings.user_agent, self.pacer)
                 items = items_from_source(source, raw, patterns, feed_url)
             except (SourceError, httpx.HTTPError) as exc:
                 summary.errors.append(f"source {source.id}: {exc}")
@@ -131,31 +135,47 @@ class Pipeline:
                     summary.duplicates += 1
                     continue
                 seen_keys.add(item.dedup_key)
-                if not self.db.article_exists(item.dedup_key):
-                    self.db.insert_first_seen(
-                        dedup_key=item.dedup_key,
-                        source_id=source.id,
-                        source_name=source.name,
-                        target_feed=item.target_feed,
-                        url=item.link,
-                        canonical_url=item.canonical_url,
-                        feed_guid=item.guid,
-                        title_original=item.title,
-                        published_at=item.published,
-                        first_seen_at=now,
-                    )
+                if self.db.insert_first_seen(
+                    dedup_key=item.dedup_key,
+                    source_id=source.id,
+                    source_name=source.name,
+                    target_feed=item.target_feed,
+                    url=item.link,
+                    canonical_url=item.canonical_url,
+                    feed_guid=item.guid,
+                    title_original=item.title,
+                    published_at=item.published,
+                    first_seen_at=now,
+                    teaser=item.summary,
+                ):
                     summary.new_items += 1
-                try:
-                    summary.evaluated += self._evaluate(item, now, summary)
-                except LLMRequestUncertain:
-                    self._publish_all(feed_names, self._now(), summary)
-                    raise
+        return summary
 
-        # 3: publish urgent items and (if due) the daily digest, then write feeds.
-        summary.feeds_written = self._publish_all(feed_names, self._now(), summary)
+    def evaluate_next(self, summary: CycleSummary, *, started: datetime | None = None) -> bool:
+        if self.stopping():
+            return False
+        now = self._now()
+        cutoff = now - timedelta(days=self.settings.retention_days)
+        retry_before = (started or now) - timedelta(minutes=self.settings.poll_interval_minutes)
+        with closing(self.db.pending(cutoff, retry_before)) as pending:
+            item = next((item for item in pending
+                         if (item.source_id, item.target_feed) in self.sources
+                         and not any(pattern.search(item.title)
+                                     for pattern in self.filters[item.source_id])), None)
+        if item is None:
+            return False
+        summary.evaluated += self._evaluate(item, summary)
+        return True
 
-        # 4: prune heavy text for old, non-kept, unpublished articles.
-        self.db.prune_summaries(cutoff)
+    def run_cycle(self) -> CycleSummary:
+        started = self._now()
+        summary = self.collect()
+        try:
+            while self.evaluate_next(summary, started=started):
+                self.publish(summary, urgent_only=True, refresh=False)
+        finally:
+            summary.feeds_written = self.publish(summary)
+        self.db.prune_summaries(self._now() - timedelta(days=self.settings.retention_days))
 
         log.info(
             "cycle done: sources=%d new=%d excluded=%d duplicates=%d evaluated=%d kept=%d "
@@ -167,32 +187,34 @@ class Pipeline:
         )
         return summary
 
-    def _evaluate(self, item: FeedItem, now: datetime, summary: CycleSummary) -> int:
+    def _evaluate(self, item: FeedItem, summary: CycleSummary) -> int:
         """Evaluate one item if it still needs (re)processing.
 
         Returns 1 when the model was invoked and succeeded, else 0.
         """
-        source = next((s for s in self.config.sources if s.id == item.source_id), None)
+        source = self.sources[item.source_id, item.target_feed]
         text = item.summary
-        if source and source.fetch_full_text:
-            full = fetch_full_text(self.http, item.link, self.settings.user_agent)
+        if source.fetch_full_text:
+            full = fetch_full_text(self.http, item.link, self.settings.user_agent, self.pacer)
             if full:
                 text = full
+        if self.stopping():
+            return 0
         try:
             local = self._now().astimezone(ZoneInfo(self.settings.timezone_name))
             result = self.llm.evaluate(
                 self.config.global_config.base_system_prompt + "\n" + _MODEL_RULES,
                 f"Jetzt: {local.isoformat()}\nArtikel veröffentlicht: {item.published or 'unbekannt'}\n"
-                + _build_user_prompt(item, text, source.prompt if source else ""),
+                + _build_user_prompt(item, text, source.prompt),
             )
         except LLMRequestUncertain:
-            self.db.mark_failed(item.dedup_key, now)
+            self.db.mark_failed(item.dedup_key, self._now())
             raise
         except LLMError as exc:
             summary.failed += 1
             summary.errors.append(f"{item.dedup_key[:12]}: {exc}")
             log.warning("model evaluation failed for %s: %s", item.source_id, exc)
-            self.db.mark_failed(item.dedup_key, now)
+            self.db.mark_failed(item.dedup_key, self._now())
             return 0
 
         keep = result.keep and result.score >= self.config.global_config.min_relevance_score
@@ -206,32 +228,33 @@ class Pipeline:
             title_de=result.title_de,
             summary_html=result.summary_markdown,
             why_it_matters=result.why_it_matters,
-            last_attempt_at=now,
+            last_attempt_at=self._now(),
         )
-        if keep and result.urgent:
-            published = self._now()
-            self.db.publish(item.dedup_key, published)
-            summary.urgent_published += 1
-            feed = self.config.global_config.feeds[item.target_feed]
-            self._write_feed(item.target_feed, feed, published)
         return 1
 
-    def _publish_all(
-        self, feed_names: set[str], now: datetime, summary: CycleSummary
+    def publish(
+        self, summary: CycleSummary, *, urgent_only: bool = False, refresh: bool = True,
+        bootstrap: bool = False,
     ) -> int:
+        now = self._now()
         written = 0
-        for feed_key in sorted(feed_names):
-            feed = self.config.global_config.feeds[feed_key]
+        for feed_key, feed in self.config.global_config.feeds.items():
+            changed = False
             for row in list(self.db.unpublished_kept(feed_key, only_urgent=True)):
                 self.db.publish(row.dedup_key, now)
                 summary.urgent_published += 1
-            if self._digest_due(feed_key, now):
-                for row in list(self.db.unpublished_kept(feed_key, only_urgent=False)):
+                changed = True
+            if not urgent_only and self._digest_due(feed_key, now):
+                rows = list(self.db.unpublished_kept(feed_key, only_urgent=False))
+                for row in rows:
                     self.db.publish(row.dedup_key, now)
                     summary.digest_published += 1
-                self._mark_digest(feed_key, now)
-            self._write_feed(feed_key, feed, now)
-            written += 1
+                if rows or not bootstrap or self.db.get_state(f"digest_date:{feed_key}"):
+                    self._mark_digest(feed_key, now)
+                changed = changed or bool(rows)
+            if changed or refresh:
+                self._write_feed(feed_key, feed, now)
+                written += 1
         return written
 
     def _digest_due(self, feed_key: str, now: datetime) -> bool:

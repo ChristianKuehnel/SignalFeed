@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_articles (
+    dedup_key TEXT PRIMARY KEY,
+    teaser TEXT NOT NULL
+);
 """
 
 
@@ -80,16 +85,16 @@ def _from_iso(value: str | None) -> datetime | None:
 
 
 class Database:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, initialize: bool = True):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path))
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.executescript(_SCHEMA)
-        self._conn.commit()
+        if initialize:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(_SCHEMA)
+        self._conn.execute("PRAGMA synchronous=NORMAL")
 
     def close(self) -> None:
         self._conn.close()
@@ -136,6 +141,7 @@ class Database:
         title_original: str,
         published_at: datetime | None,
         first_seen_at: datetime,
+        teaser: str = "",
     ) -> bool:
         """Record an item we have never seen. Returns False if it already
         existed (i.e. this is a repeat, not a first sight)."""
@@ -159,16 +165,32 @@ class Database:
                 _iso(first_seen_at),
             ),
         )
+        self._conn.execute(
+            """INSERT OR IGNORE INTO pending_articles (dedup_key, teaser)
+               SELECT dedup_key, ? FROM articles WHERE dedup_key=? AND status='failed'""",
+            (teaser[:12000], dedup_key),
+        )
         self._conn.commit()
         return cur.rowcount > 0
 
-    def unprocessed_keys(self) -> Iterator[tuple[str, str, str]]:
-        """(dedup_key, target_feed, status) for items needing (re)processing."""
-        for row in self._conn.execute(
-            "SELECT dedup_key, target_feed, status FROM articles "
-            "WHERE status != 'evaluated' ORDER BY first_seen_at"
-        ):
-            yield row["dedup_key"], row["target_feed"], row["status"]
+    def pending(self, cutoff: datetime, retry_before: datetime) -> Iterator[FeedItem]:
+        rows = self._conn.execute(
+            """SELECT a.*, p.teaser FROM pending_articles p JOIN articles a USING (dedup_key)
+               WHERE a.status='failed' AND COALESCE(a.published_at, a.first_seen_at) >= ?
+                 AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= ?)
+               ORDER BY a.last_attempt_at IS NOT NULL, a.rowid""",
+            (_iso(cutoff), _iso(retry_before)),
+        )
+        try:
+            for row in rows:
+                yield FeedItem(
+                    source_id=row["source_id"], source_name=row["source_name"],
+                    target_feed=row["target_feed"], title=row["title_original"], link=row["url"],
+                    guid=row["feed_guid"], published=_from_iso(row["published_at"]),
+                    summary=row["teaser"], dedup_key=row["dedup_key"],
+                )
+        finally:
+            rows.close()
 
     def mark_evaluated(
         self,
@@ -199,6 +221,7 @@ class Database:
                 dedup_key,
             ),
         )
+        self._conn.execute("DELETE FROM pending_articles WHERE dedup_key=?", (dedup_key,))
         self._conn.commit()
 
     def mark_failed(self, dedup_key: str, last_attempt_at: datetime) -> None:
@@ -212,12 +235,11 @@ class Database:
     def unpublished_kept(
         self, target_feed: str, only_urgent: bool
     ) -> Iterator[ArticleRow]:
-        where = "target_feed = ? AND status='evaluated' AND keep=1 "
-        params: list = [target_feed]
-        if only_urgent:
-            where += "AND urgent=1 "
-        where += "AND published_at_feed IS NULL"
-        for row in self._conn.execute(f"SELECT * FROM articles WHERE {where}", params):
+        for row in self._conn.execute(
+            """SELECT * FROM articles WHERE target_feed = ? AND status='evaluated'
+               AND keep=1 AND urgent=? AND published_at_feed IS NULL""",
+            (target_feed, int(only_urgent)),
+        ):
             yield self._row(row)
 
     def publish(self, dedup_key: str, published_at_feed: datetime) -> None:
@@ -256,6 +278,12 @@ class Database:
             WHERE status='evaluated' AND summary_html IS NOT NULL
               AND COALESCE(published_at, first_seen_at) < ?
             """,
+            (_iso(older_than),),
+        )
+        self._conn.execute(
+            """DELETE FROM pending_articles WHERE dedup_key IN (
+                   SELECT dedup_key FROM articles
+                   WHERE COALESCE(published_at, first_seen_at) < ?)""",
             (_iso(older_than),),
         )
         self._conn.commit()

@@ -71,6 +71,12 @@ check that llama.cpp is idle before restarting. Avoid automatic restart
 policies that would bypass this check. When stopping the container, allow at
 least the configured `LLM_TIMEOUT_SECONDS` for the current request to end.
 
+Feed polling and the daily digest continue while the model is busy. The digest
+only includes articles evaluated by publication time; late results wait for
+the next digest unless urgent. Feed and article downloads share a one-second
+minimum interval per hostname, including redirects. Adjust it with
+`SOURCE_REQUEST_DELAY_SECONDS`.
+
 ## Development
 
 ```sh

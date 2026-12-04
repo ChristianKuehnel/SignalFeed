@@ -63,3 +63,34 @@ def test_normalize_url_drops_fragment_and_tracking():
 def test_empty_feed_yields_no_items():
     xml = b"<?xml version='1.0'?><rss version='2.0'><channel><title>t</title></channel></rss>"
     assert items_from_source(SRC, xml) == []
+
+
+def test_pacing_shared_by_feed_full_text_and_redirects():
+    import httpx
+
+    from signalfeed.feeds import RequestPacer, fetch_feed, fetch_full_text
+
+    now = 0.0
+    starts = []
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    def respond(request):
+        starts.append((request.url.host, now))
+        if request.url.path == "/rss":
+            return httpx.Response(302, headers={"location": "/feed.xml"})
+        if request.url.path == "/feed.xml":
+            return httpx.Response(200, text=RSS_FEED)
+        return httpx.Response(403)
+
+    pacer = RequestPacer(2, clock=lambda: now, wait=advance)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        fetch_feed(http, SRC, "test", pacer)
+        fetch_full_text(http, "https://other.example.com/article", "test", pacer)
+        fetch_full_text(http, "https://news.example.com/article", "test", pacer)
+    assert starts == [
+        ("news.example.com", 0), ("news.example.com", 2),
+        ("other.example.com", 2), ("news.example.com", 4),
+    ]

@@ -26,9 +26,13 @@ This plan records the agreed first delivery. Where it differs from the original
   urgent items as soon as they are classified. An item is urgent only if the source
   describes a concrete impact now or within 24 hours (e.g. a closure, strike,
   outage or imminent deadline). No urgency merely because a story is recent.
-  Release standard entries in the daily digest at 07:00 in the configured time
-  zone, or on the first successful cycle after that time. A missed digest catches
-  up on startup. A source outage must not delay entries already in SQLite.
+  Release evaluated standard entries in the daily digest at 07:00 in the
+  configured time zone, independently of polling and model processing.
+  A missed digest catches up on startup. Results after the digest wait for the
+  next slot unless urgent. Polling, model evaluation and publication run
+  independently. Pending articles survive restarts in SQLite.
+- Space feed and article downloads, including redirects, by at least one
+  second per hostname (`SOURCE_REQUEST_DELAY_SECONDS`).
 - Produce one RSS 2.0 feed per target; keep at most 100 entries from the last
   seven days (both limits configurable). Retain minimal deduplication state
   after pruning old summaries. No trend synthesis, UI, accounts or direct

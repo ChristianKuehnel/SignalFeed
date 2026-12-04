@@ -202,3 +202,28 @@ def test_full_text_and_paywall_fallback(settings, db, http, clock):
         make(settings, feed_config(fetch_full_text=True), db, llm, http, clock).run_cycle()
     assert "extracted main body" in llm.calls[0][1]
     assert "Teaser two" in llm.calls[1][1]
+
+
+def test_queued_items_survive_restart_and_source_outage(settings, http, clock):
+    config = feed_config()
+    path = settings.data_dir / "signalfeed.db"
+    first = Database(path)
+    try:
+        with respx.mock:
+            respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+            pipeline = make(settings, config, first, FakeLLM([]), http, clock)
+            assert pipeline.collect().new_items == 2
+    finally:
+        first.close()
+
+    restarted = Database(path)
+    try:
+        llm = FakeLLM([ev(), ev()])
+        with respx.mock:
+            respx.get("https://news.example.com/rss").respond(503)
+            result = make(settings, config, restarted, llm, http, clock).run_cycle()
+        assert result.sources == 0
+        assert result.evaluated == result.digest_published == 2
+        assert "Teaser one" in llm.calls[0][1]
+    finally:
+        restarted.close()

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
+from threading import Lock
+from time import monotonic, sleep
 from typing import Iterable
 from urllib.parse import urljoin, urlsplit
 
@@ -20,6 +23,35 @@ _MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB guard per feed response
 
 class SourceError(Exception):
     """A single source failed; the rest of the run must continue."""
+
+
+class RequestPacer:
+    """Space outbound requests to the same hostname across both workers."""
+
+    def __init__(self, delay: float, *, clock=monotonic, wait=sleep):
+        self.delay = delay
+        self.clock = clock
+        self.wait = wait
+        self._lock = Lock()
+        self._hosts: dict[str, tuple[Lock, list[float]]] = {}
+
+    @contextmanager
+    def request(self, url: str):
+        if not self.delay:
+            yield
+            return
+        hostname = httpx.URL(url).raw_host.decode("ascii").lower().rstrip(".")
+        with self._lock:
+            if hostname not in self._hosts:
+                self._hosts[hostname] = Lock(), []
+            lock, previous = self._hosts[hostname]
+        with lock:
+            if previous:
+                wait = previous[0] + self.delay - self.clock()
+                if wait > 0:
+                    self.wait(wait)
+            previous[:] = [self.clock()]
+            yield
 
 
 @dataclass
@@ -157,12 +189,15 @@ def _is_https(url: str) -> bool:
         return False
 
 
-def _download(client: httpx.Client, url: str, user_agent: str) -> tuple[bytes, str]:
+def _download(
+    client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None,
+) -> tuple[bytes, str]:
     for _ in range(6):
         if not _is_https(url):
             raise SourceError("source and article requests require HTTPS")
-        with client.stream("GET", url, headers={"User-Agent": user_agent},
-                           follow_redirects=False) as response:
+        pace = pacer.request(url) if pacer else nullcontext()
+        with pace, client.stream("GET", url, headers={"User-Agent": user_agent},
+                                 follow_redirects=False) as response:
             if response.is_redirect and response.headers.get("location"):
                 url = urljoin(str(response.url), response.headers["location"])
                 continue
@@ -177,16 +212,19 @@ def _download(client: httpx.Client, url: str, user_agent: str) -> tuple[bytes, s
 
 
 def fetch_feed(
-    client: httpx.Client, source: SourceDefinition, user_agent: str
+    client: httpx.Client, source: SourceDefinition, user_agent: str,
+    pacer: RequestPacer | None = None,
 ) -> tuple[bytes, str]:
-    return _download(client, source.url, user_agent)
+    return _download(client, source.url, user_agent, pacer)
 
 
-def fetch_full_text(client: httpx.Client, url: str, user_agent: str) -> str | None:
+def fetch_full_text(
+    client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None = None,
+) -> str | None:
     """Extract main article text; returns None on any failure so callers can
     fall back to the feed teaser."""
     try:
-        body, final_url = _download(client, url, user_agent)
+        body, final_url = _download(client, url, user_agent, pacer)
     except (httpx.HTTPError, SourceError):
         return None
     try:
