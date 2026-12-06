@@ -34,6 +34,10 @@ def _rfc822(dt: datetime | None) -> str | None:
 
 
 def build_item_html(row: ArticleRow) -> str:
+    if row.is_error_report:
+        entries = "".join(f"<li>{escape(line)}</li>" for line in row.summary_html.splitlines())
+        return f"<ul>{entries}</ul>"
+
     parts = [_to_html(row.summary_html)]
     if row.why_it_matters:
         parts.append(f"<p><em>{escape(row.why_it_matters)}</em></p>")
@@ -72,9 +76,12 @@ def build_rss(
         pub = _rfc822(row.published_at or row.published_at_feed or row.first_seen_at)
         lines.append("    <item>")
         lines.append(f"      <title>{build_item_title(row)}</title>")
-        lines.append(f"      <link>{escape(row.url)}</link>")
+        if row.url:
+            lines.append(f"      <link>{escape(row.url)}</link>")
         lines.append(f'      <guid isPermaLink="false">urn:signalfeed:{row.dedup_key}</guid>')
-        if row.urgent:
+        if row.is_error_report:
+            lines.append("      <category>processing-errors</category>")
+        elif row.urgent:
             lines.append("      <category>urgent</category>")
         if pub:
             lines.append(f"      <pubDate>{pub}</pubDate>")

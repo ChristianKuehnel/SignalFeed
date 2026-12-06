@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from xml.etree import ElementTree
+
+import pytest
+import respx
+
 from conftest import ARTICLE_HTML, FakeLLM, RSS_FEED, ev
-from signalfeed.config import AppConfig, SourceDefinition
+from signalfeed.config import AppConfig, FeedDefinition, SourceDefinition
 from signalfeed.db import Database
 from signalfeed.feeds import items_from_source
-from signalfeed.llm import LLMError
+from signalfeed.llm import LLMError, LLMRequestUncertain
 from signalfeed.pipeline import Pipeline
-import respx
 
 
 def feed_config(fetch_full_text=False):
@@ -152,6 +156,72 @@ def test_failed_item_is_retried_next_cycle(settings, db, http, clock):
         s2 = make(settings, config, db, retry, http, clock).run_cycle()
     assert s2.failed == 0
     assert len(retry.calls) == 1  # "one" again; "two" was already evaluated
+
+
+def error_reports(settings, filename="feed_makro.xml"):
+    return ElementTree.parse(settings.output_dir / filename).findall(
+        "./channel/item[category='processing-errors']"
+    )
+
+
+def test_daily_error_report_aggregates_cycle_and_survives_restart(settings, db, http, clock):
+    config = feed_config()
+    config.global_config.feeds["other"] = FeedDefinition(
+        title="Other", output_filename="other.xml"
+    )
+    config.sources.append(config.sources[0].model_copy(update={
+        "id": "offline", "url": "https://offline.example.com/rss?token=private",
+    }))
+    with respx.mock:
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        offline = respx.get(config.sources[1].url).respond(503)
+        llm = FakeLLM([LLMError("private reply"), LLMError("another private reply")])
+        summary = make(settings, config, db, llm, http, clock).run_cycle()
+        assert len(summary.errors) == 3
+        report, = error_reports(settings)
+        first_guid = report.findtext("guid")
+        assert report.findtext("title") == "SignalFeed: Verarbeitungsfehler (3)"
+        body = report.findtext("description")
+        assert "2× Quelle src – Modellbewertung" in body
+        assert "1× Quelle offline – Feed-Abruf: HTTP 503" in body
+        assert "private" not in body
+        assert not error_reports(settings, "other.xml")
+
+        clock.advance(minutes=30)
+        make(settings, config, db, FakeLLM([ev(), ev()]), http, clock).run_cycle()
+        assert [r.findtext("guid") for r in error_reports(settings)] == [first_guid]
+
+        # The next day's run has no new errors; it still publishes the buffered failure.
+        offline.respond(200, content="<rss version='2.0'><channel><title>ok</title></channel></rss>")
+        clock.advance(hours=17)  # 06:30 local, still in the previous slot
+        restarted = Database(db.path)
+        try:
+            pipeline = make(settings, config, restarted, FakeLLM([]), http, clock)
+            pipeline.run_cycle()
+            assert len(error_reports(settings)) == 1
+            clock.advance(minutes=30)  # 07:00 local
+            assert not pipeline.run_cycle().errors
+            latest, previous = error_reports(settings)
+            assert latest.findtext("title") == "SignalFeed: Verarbeitungsfehler (1)"
+            assert latest.findtext("guid") != first_guid
+            assert previous.findtext("guid") == first_guid
+            clock.advance(days=1)
+            pipeline.run_cycle()
+            assert len(error_reports(settings)) == 2
+        finally:
+            restarted.close()
+
+
+def test_interrupted_model_is_reported_without_continuing_evaluation(settings, db, http, clock):
+    llm = FakeLLM([LLMRequestUncertain("request may still be running"), ev()])
+    with respx.mock:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        with pytest.raises(LLMRequestUncertain):
+            make(settings, feed_config(), db, llm, http, clock).run_cycle()
+
+    assert len(llm.calls) == 1
+    report, = error_reports(settings)
+    assert "Verarbeitung angehalten" in report.findtext("description")
 
 
 def test_unknown_target_feed_is_reported(settings, db, http, clock):

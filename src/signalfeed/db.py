@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Iterator
 
@@ -52,6 +53,13 @@ CREATE TABLE IF NOT EXISTS pending_articles (
     dedup_key TEXT PRIMARY KEY,
     teaser TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS processing_errors (
+    target_feed TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    count       INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (target_feed, message)
+);
 """
 
 
@@ -74,6 +82,10 @@ class ArticleRow:
     summary_html: str
     why_it_matters: str
     published_at_feed: datetime | None
+
+    @property
+    def is_error_report(self) -> bool:
+        return self.dedup_key.startswith("errors:")
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -262,12 +274,49 @@ class Database:
             WHERE target_feed=? AND status='evaluated' AND keep=1
               AND published_at_feed IS NOT NULL
               AND COALESCE(published_at, first_seen_at) >= ? AND published_at_feed <= ?
-            ORDER BY published_at_feed DESC, first_seen_at DESC
+            ORDER BY published_at_feed DESC, first_seen_at DESC, rowid DESC
             LIMIT ?
             """,
             (target_feed, _iso(since), _iso(until), limit),
         ).fetchall()
         return [self._row(r) for r in rows]
+
+    def record_errors(self, errors: list[tuple[str, str]]) -> None:
+        if errors:
+            with self._conn:
+                self._conn.executemany(
+                    """INSERT INTO processing_errors (target_feed, message) VALUES (?, ?)
+                       ON CONFLICT(target_feed, message) DO UPDATE SET count = count + 1""",
+                    errors,
+                )
+
+    def publish_error_report(self, target_feed: str, slot: date, now: datetime) -> bool:
+        """Move buffered errors into a published item without losing concurrent additions."""
+        if not self._conn.execute(
+            "SELECT 1 FROM processing_errors WHERE target_feed = ? LIMIT 1", (target_feed,)
+        ).fetchone():
+            return False
+        with self._conn:
+            rows = self._conn.execute(
+                "DELETE FROM processing_errors WHERE target_feed = ? RETURNING message, count",
+                (target_feed,),
+            ).fetchall()
+            count = sum(row["count"] for row in rows)
+            title = f"SignalFeed: Verarbeitungsfehler ({count})"
+            body = "\n".join(
+                f"{row['count']}× {row['message']}"
+                for row in sorted(rows, key=lambda row: row["message"])
+            )
+            feed_id = sha256(target_feed.encode()).hexdigest()
+            self._conn.execute(
+                """INSERT INTO articles (
+                       dedup_key, source_id, target_feed, url, canonical_url, title_original,
+                       first_seen_at, status, keep, urgent, title_de, summary_html, published_at_feed
+                   ) VALUES (?, '', ?, '', '', ?, ?, 'evaluated', 1, 0, ?, ?, ?)""",
+                (f"errors:{feed_id}:{slot}", target_feed, title, _iso(now), title, body, _iso(now)),
+            )
+            self.set_state(f"error_report_date:{target_feed}", slot.isoformat())
+        return True
 
     def prune_summaries(self, older_than: datetime) -> int:
         """Clear old summaries while retaining deduplication state."""

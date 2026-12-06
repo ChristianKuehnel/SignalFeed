@@ -8,6 +8,7 @@ import httpx
 
 from conftest import RSS_FEED, ev
 from signalfeed import cli
+from signalfeed.llm import LLMError
 
 
 def test_poll_and_digest_progress_while_model_is_blocked(settings, app_config, monkeypatch):
@@ -36,7 +37,7 @@ def test_poll_and_digest_progress_while_model_is_blocked(settings, app_config, m
                 return ev(title="Daily item")
             second_call.set()
             assert release.wait(10)
-            return ev(title="Later item")
+            raise LLMError("unusable model response")
 
         def close(self):
             pass
@@ -83,3 +84,5 @@ def test_poll_and_digest_progress_while_model_is_blocked(settings, app_config, m
         worker.join(timeout=5)
     assert not worker.is_alive()
     assert not errors
+    report, = ElementTree.parse(path).findall("./channel/item[category='processing-errors']")
+    assert "1× Quelle src – Modellbewertung" in report.findtext("description")

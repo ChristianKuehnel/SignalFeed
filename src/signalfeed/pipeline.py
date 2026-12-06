@@ -59,6 +59,22 @@ def _digest_date(now: datetime, settings: Settings) -> date:
     )
 
 
+def _error_reason(exc: Exception) -> str:
+    # Raw HTTP errors can include private URLs, and model errors can include response data.
+    cause = exc.__cause__ or exc
+    if isinstance(cause, httpx.HTTPStatusError):
+        return f"HTTP {cause.response.status_code}"
+    if isinstance(exc, SourceError):
+        return str(exc)
+    if isinstance(exc, LLMRequestUncertain):
+        return "Anfrage möglicherweise noch aktiv; Verarbeitung angehalten"
+    return type(cause).__name__
+
+
+def _error_message(source_id: str, stage: str, reason: str) -> str:
+    return " ".join(f"Quelle {source_id} – {stage}: {reason}".split())
+
+
 def _build_user_prompt(item: FeedItem, text: str, source_prompt: str) -> str:
     body = f"Titel: {item.title}\nQuelle: {item.source_name}\nURL: {item.link}"
     if text:
@@ -101,6 +117,7 @@ class Pipeline:
         now = self._now()
         summary = CycleSummary()
         feed_names = self.config.feed_names()
+        errors: list[tuple[str, str]] = []
         seen_keys: set[str] = set()
         cutoff = now - timedelta(days=self.settings.retention_days)
 
@@ -111,6 +128,10 @@ class Pipeline:
                 summary.errors.append(
                     f"source {source.id}: unknown target_feed '{source.target_feed}'"
                 )
+                message = _error_message(
+                    source.id, "Konfiguration", f"unbekannter Zielfeed '{source.target_feed}'"
+                )
+                errors.extend((feed_key, message) for feed_key in feed_names)
                 continue
             patterns = self.filters.get(source.id, [])
             try:
@@ -118,6 +139,9 @@ class Pipeline:
                 items = items_from_source(source, raw, patterns, feed_url)
             except (SourceError, httpx.HTTPError) as exc:
                 summary.errors.append(f"source {source.id}: {exc}")
+                errors.append((
+                    source.target_feed, _error_message(source.id, "Feed-Abruf", _error_reason(exc))
+                ))
                 log.warning("source %s failed: %s", source.id, exc)
                 continue
 
@@ -149,6 +173,7 @@ class Pipeline:
                     teaser=item.summary,
                 ):
                     summary.new_items += 1
+        self.db.record_errors(errors)
         return summary
 
     def evaluate_next(self, summary: CycleSummary, *, started: datetime | None = None) -> bool:
@@ -207,14 +232,16 @@ class Pipeline:
                 f"Jetzt: {local.isoformat()}\nArtikel veröffentlicht: {item.published or 'unbekannt'}\n"
                 + _build_user_prompt(item, text, source.prompt),
             )
-        except LLMRequestUncertain:
-            self.db.mark_failed(item.dedup_key, self._now())
-            raise
         except LLMError as exc:
             summary.failed += 1
             summary.errors.append(f"{item.dedup_key[:12]}: {exc}")
-            log.warning("model evaluation failed for %s: %s", item.source_id, exc)
             self.db.mark_failed(item.dedup_key, self._now())
+            self.db.record_errors([(
+                item.target_feed, _error_message(item.source_id, "Modellbewertung", _error_reason(exc))
+            )])
+            if isinstance(exc, LLMRequestUncertain):
+                raise
+            log.warning("model evaluation failed for %s: %s", item.source_id, exc)
             return 0
 
         keep = result.keep and result.score >= self.config.global_config.min_relevance_score
@@ -240,36 +267,34 @@ class Pipeline:
         written = 0
         for feed_key, feed in self.config.global_config.feeds.items():
             changed = False
+            digest_key = f"digest_date:{feed_key}"
             for row in list(self.db.unpublished_kept(feed_key, only_urgent=True)):
                 self.db.publish(row.dedup_key, now)
                 summary.urgent_published += 1
                 changed = True
-            if not urgent_only and self._digest_due(feed_key, now):
+            if not urgent_only and self._digest_due(digest_key, now):
                 rows = list(self.db.unpublished_kept(feed_key, only_urgent=False))
                 for row in rows:
                     self.db.publish(row.dedup_key, now)
                     summary.digest_published += 1
-                if rows or not bootstrap or self.db.get_state(f"digest_date:{feed_key}"):
-                    self._mark_digest(feed_key, now)
+                if rows or not bootstrap or self.db.get_state(digest_key):
+                    self.db.set_state(digest_key, _digest_date(now, self.settings).isoformat())
                 changed = changed or bool(rows)
+            if not urgent_only and self._digest_due(f"error_report_date:{feed_key}", now):
+                if self.db.publish_error_report(feed_key, _digest_date(now, self.settings), now):
+                    changed = True
             if changed or refresh:
                 self._write_feed(feed_key, feed, now)
                 written += 1
         return written
 
-    def _digest_due(self, feed_key: str, now: datetime) -> bool:
-        key = f"digest_date:{feed_key}"
+    def _digest_due(self, key: str, now: datetime) -> bool:
         last = self.db.get_state(key)
         target = _digest_date(now, self.settings).isoformat()
         if last is None:
             local = now.astimezone(ZoneInfo(self.settings.timezone_name))
             return local.time() >= self.settings.digest_time
         return last < target
-
-    def _mark_digest(self, feed_key: str, now: datetime) -> None:
-        self.db.set_state(
-            f"digest_date:{feed_key}", _digest_date(now, self.settings).isoformat()
-        )
 
     def _write_feed(self, feed_key: str, feed, now: datetime) -> None:
         since = now - timedelta(days=self.settings.retention_days)

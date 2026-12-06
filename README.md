@@ -74,8 +74,17 @@ least the configured `LLM_TIMEOUT_SECONDS` for the current request to end.
 
 Feed polling and the daily digest continue while the model is busy. The digest
 only includes articles evaluated by publication time; late results wait for
-the next digest unless urgent. Feed and article downloads share a one-second
-minimum interval per hostname, including redirects. Adjust it with
+the next digest unless urgent.
+
+Feed fetch and model evaluation failures are bundled into a single
+`SignalFeed: Verarbeitungsfehler` entry per affected feed and daily digest
+slot, with counts for repeated failures. Errors from `signalfeed once` are
+published together at the end of the run if the slot is due. New failures
+after a report has been published wait for the next slot, even across a
+restart. No report is added when there are no failures.
+
+Feed and article downloads share a one-second minimum interval per hostname,
+including redirects. Adjust it with
 `SOURCE_REQUEST_DELAY_SECONDS`.
 
 ## Development
