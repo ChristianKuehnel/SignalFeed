@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
 from xml.etree import ElementTree
 
-import pytest
+import httpx
 import respx
 
 from conftest import ARTICLE_HTML, FakeLLM, RSS_FEED, ev
 from signalfeed.config import AppConfig, FeedDefinition, SourceDefinition
 from signalfeed.db import Database
 from signalfeed.feeds import items_from_source
-from signalfeed.llm import LLMError, LLMRequestUncertain
-from signalfeed.pipeline import Pipeline
+from signalfeed.llm import LLMError, LLMRequestUncertain, OpenAICompatibleClient
+from signalfeed.pipeline import CycleSummary, Pipeline
 
 
 def feed_config(fetch_full_text=False):
@@ -216,12 +218,165 @@ def test_interrupted_model_is_reported_without_continuing_evaluation(settings, d
     llm = FakeLLM([LLMRequestUncertain("request may still be running"), ev()])
     with respx.mock:
         respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
-        with pytest.raises(LLMRequestUncertain):
-            make(settings, feed_config(), db, llm, http, clock).run_cycle()
+        pipeline = make(settings, feed_config(), db, llm, http, clock)
+        assert pipeline.run_cycle().failed == 1
+        assert pipeline.progress()["model"]["state"] == "blocked"
 
     assert len(llm.calls) == 1
     report, = error_reports(settings)
     assert "Verarbeitung angehalten" in report.findtext("description")
+
+
+def test_invalid_output_exhausts_only_one_articles_retry_budget(settings, db, http, clock):
+    llm = FakeLLM([LLMError("private output"), ev(urgent=True), LLMError("bad"), LLMError("bad")])
+    config = feed_config()
+    pipeline = make(settings, config, db, llm, http, clock)
+    with respx.mock:
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        assert pipeline.run_cycle().evaluated == 1
+        clock.advance(minutes=30)
+        assert pipeline.run_cycle().failed == 1
+        clock.advance(minutes=60)
+        assert pipeline.run_cycle().failed == 1
+        clock.advance(hours=4)
+        assert pipeline.run_cycle().failed == 0
+
+    assert len(llm.calls) == 4
+    rss = ElementTree.parse(settings.output_dir / "feed_makro.xml")
+    assert len(rss.findall("./channel/item[category='urgent']")) == 1
+    assert "private output" not in (settings.output_dir / "feed_makro.xml").read_text()
+
+
+def test_failed_rss_write_keeps_previous_file_and_retries(settings, db, http, clock, monkeypatch):
+    config = feed_config()
+    llm = FakeLLM([ev(urgent=True), ev(keep=False)])
+    pipeline = make(settings, config, db, llm, http, clock)
+    pipeline.publish(CycleSummary())
+    path = settings.output_dir / "feed_makro.xml"
+    original = path.read_bytes()
+    write = pipeline._write_feed
+
+    def fail(*args):
+        raise OSError("private path")
+
+    monkeypatch.setattr(pipeline, "_write_feed", fail)
+    with respx.mock:
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        assert pipeline.run_cycle().feeds_written == 0
+    assert path.read_bytes() == original
+    feed = pipeline.progress()["feeds"]["makro"]
+    assert feed["last_publication_at"] is None
+    assert feed["write_error"] == "OSError"
+
+    clock.advance(seconds=30)
+    monkeypatch.setattr(pipeline, "_write_feed", write)
+    assert pipeline.publish(CycleSummary(), refresh=False) == 1
+    assert pipeline.publish(CycleSummary(), refresh=False) == 0
+    feed = pipeline.progress()["feeds"]["makro"]
+    assert feed["last_publication_at"] == clock().isoformat()
+    assert feed["write_error"] is None
+    assert len(ElementTree.parse(path).findall("./channel/item[category='urgent']")) == 1
+
+
+def test_http_500_backoff_recovers_without_duplicate_items(settings, db, http, clock):
+    config = feed_config()
+    calls = []
+
+    def respond(request):
+        assert "in_flight" in db.model_state()
+        calls.append(request)
+        if len(calls) <= 2:
+            return httpx.Response(500)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"keep":true,"score":8,"urgent":true}'}}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as backend, respx.mock:
+        llm = OpenAICompatibleClient(settings.llm_base_url, settings.llm_model, http_client=backend)
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        pipeline = make(settings, config, db, llm, http, clock)
+        assert pipeline.run_cycle().failed == 1
+        assert pipeline.progress()["model"]["state"] == "backoff"
+        clock.advance(seconds=4)
+        pipeline.run_cycle()
+        assert len(calls) == 1
+        clock.advance(seconds=1)
+        assert pipeline.run_cycle().failed == 1
+        clock.advance(seconds=9)
+        pipeline.run_cycle()
+        assert len(calls) == 2
+        clock.advance(seconds=1)
+        assert pipeline.run_cycle().evaluated == 2
+        assert pipeline.progress()["model"]["state"] == "ready"
+        pipeline.run_cycle()
+
+    assert len(calls) == 4
+    rss = ElementTree.parse(settings.output_dir / "feed_makro.xml")
+    guids = [item.findtext("guid") for item in rss.findall("./channel/item[category='urgent']")]
+    assert len(guids) == len(set(guids)) == 2
+
+
+def test_prolonged_model_outage_caps_backoff_and_preserves_rss(settings, db, http, clock):
+    settings = replace(settings, source_request_delay_seconds=0)
+    config = feed_config()
+    calls = []
+    outage = True
+    rss_path = settings.output_dir / "feed_makro.xml"
+
+    def respond(request):
+        calls.append(request)
+        if outage and len(calls) > 1:
+            return httpx.Response(500)
+        title = "Existing article" if len(calls) == 1 else "Recovered article"
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": ev(title=title, urgent=True).model_dump_json()}}],
+        })
+
+    def urgent_items():
+        return ElementTree.parse(rss_path).findall("./channel/item[category='urgent']")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as backend, respx.mock:
+        llm = OpenAICompatibleClient(settings.llm_base_url, settings.llm_model, http_client=backend)
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        pipeline = make(settings, config, db, llm, http, clock)
+        first = pipeline.run_cycle()
+        assert first.evaluated == first.failed == 1
+        existing, = urgent_items()
+        existing_guid = existing.findtext("guid")
+
+        # Stay down for another attempt after reaching the cap: it must stay at 300 seconds.
+        delays = (5, 10, 20, 40, 80, 160, 300, 300)
+        for failures, delay in enumerate(delays, start=1):
+            assert len(calls) == failures + 1  # Includes the initial successful evaluation.
+            state = pipeline.progress()["model"]
+            assert state["state"] == "backoff"
+            assert state["retry_at"] == (clock() + timedelta(seconds=delay)).isoformat()
+
+            clock.advance(seconds=delay - 1)
+            waiting = pipeline.run_cycle()
+            assert waiting.sources == 1
+            assert waiting.evaluated == waiting.failed == 0
+            assert len(calls) == failures + 1
+            assert [item.findtext("guid") for item in urgent_items()] == [existing_guid]
+
+            if failures < len(delays):
+                clock.advance(seconds=1)
+                assert pipeline.run_cycle().failed == 1
+
+        outage = False
+        clock.advance(seconds=1)
+        assert pipeline.run_cycle().evaluated == 1
+        assert pipeline.progress()["model"]["state"] == "ready"
+        assert pipeline.run_cycle().evaluated == 0
+
+    assert len(calls) == len(delays) + 2
+    items = urgent_items()
+    assert {item.findtext("title") for item in items} == {
+        "Existing article · Source", "Recovered article · Source",
+    }
+    guids = [item.findtext("guid") for item in items]
+    assert len(guids) == len(set(guids)) == 2
+    assert existing_guid in guids
 
 
 def test_unknown_target_feed_is_reported(settings, db, http, clock):

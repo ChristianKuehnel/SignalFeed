@@ -67,14 +67,31 @@ public in its GitHub package settings, or you can sign in with `podman login
 ghcr.io` using credentials that can read the package.
 
 Model requests are strictly sequential. Do not start a second worker against
-the same llama.cpp server. If a request is interrupted, SignalFeed stops;
-check that llama.cpp is idle before restarting. Avoid automatic restart
-policies that would bypass this check. When stopping the container, allow at
-least the configured `LLM_TIMEOUT_SECONDS` for the current request to end.
+the same model server. For transient failures such as a complete HTTP 500
+response, SignalFeed retries with exponential backoff (5 seconds to 5 minutes)
+without restarting. Following a disconnect, read timeout, or other failure
+that may leave inference running remotely, SignalFeed pauses only model
+evaluation. The pause survives restarts; source polling and publication of
+already evaluated items continue. An HTTP health check against the model
+server cannot establish that the previous inference is no longer running.
+
+To resume after an uncertain request, stop the worker and confirm that the
+previous inference has finished (or has been cancelled). With the same
+`DATA_DIR` mounted, run `signalfeed resume-model --backend-idle`, then start
+the worker again. The command refuses to run while the worker is active.
+When stopping the container, allow at least the configured
+`LLM_TIMEOUT_SECONDS` for the current request to end.
 
 Feed polling and the daily digest continue while the model is busy. The digest
 only includes articles evaluated by publication time; late results wait for
 the next digest unless urgent.
+
+Invalid model replies are retried per article, up to three invalid replies
+total, without blocking other articles. Deferred articles remain queued
+within the configured retention window, even if they disappear from the
+source feed. Set `LLM_JSON_SCHEMA=1` if your backend supports strict
+`json_schema` chat completions; otherwise the default is `json_object`.
+In both cases scores must be integers from 1 to 10.
 
 Feed fetch and model evaluation failures are bundled into a single
 `SignalFeed: Verarbeitungsfehler` entry per affected feed and daily digest
@@ -82,6 +99,16 @@ slot, with counts for repeated failures. Errors from `signalfeed once` are
 published together at the end of the run if the slot is due. New failures
 after a report has been published wait for the next slot, even across a
 restart. No report is added when there are no failures.
+
+`/health` only checks HTTP availability. The worker writes `status.json`
+alongside the RSS files, and the built-in server exposes it at `/status.json`.
+If you use a separate read-only file server, serve that file from the same
+volume and disable caching for it. Monitor `last_successful_poll_at` for each
+feed against `poll_interval_seconds` to detect stale processing; a successful
+poll with zero new articles still advances it. The model state separately
+shows `ready`, `running`, `backoff`, or `blocked`. `last_feed_write_at` tracks
+successful XML writes; `last_publication_at` only advances when new items
+were published. The last valid XML remains available during an outage.
 
 Feed and article downloads share a one-second minimum interval per hostname,
 including redirects. Adjust it with

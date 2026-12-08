@@ -24,7 +24,16 @@ class LLMError(Exception):
 
 
 class LLMRequestUncertain(LLMError):
-    """The request may still be running remotely; stop sending work."""
+    """The request may still be running remotely."""
+
+
+class LLMBackendError(LLMError):
+    """The request ended or did not start, but the backend is unavailable."""
+
+    def __init__(self, reason: str, *, retryable: bool = True):
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = retryable
 
 
 def _first_balanced_object(text: str) -> str | None:
@@ -73,12 +82,12 @@ def parse_evaluation(raw: str) -> LLMEvaluation:
         raise LLMError("model reply contains no JSON object")
     try:
         payload = json.loads(candidate)
-    except json.JSONDecodeError as exc:
-        raise LLMError(f"model reply is not valid JSON: {exc}") from exc
+    except json.JSONDecodeError:
+        raise LLMError("model reply is not valid JSON") from None
     try:
-        return LLMEvaluation.model_validate(payload)
-    except ValidationError as exc:
-        raise LLMError(f"model reply failed schema validation: {exc}") from exc
+        return LLMEvaluation.model_validate(payload, strict=True)
+    except ValidationError:
+        raise LLMError("model reply failed schema validation") from None
 
 
 class LLMClient(Protocol):
@@ -93,11 +102,24 @@ class OpenAICompatibleClient:
         api_key: str = "",
         http_client: httpx.Client | None = None,
         timeout: float = 600.0,
+        json_schema: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        self.response_format = {"type": "json_object"}
+        if json_schema:
+            # Request all fields for compatibility with strict OpenAI schema mode.
+            schema = LLMEvaluation.model_json_schema()
+            schema["additionalProperties"] = False
+            schema["required"] = list(schema["properties"])
+            for field in schema["properties"].values():
+                field.pop("default", None)
+            self.response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": "article_evaluation", "strict": True, "schema": schema},
+            }
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=timeout, trust_env=False)
         self._request_lock = threading.Lock()
@@ -135,7 +157,7 @@ class OpenAICompatibleClient:
                     ],
                     "temperature": 0.2,
                     "max_tokens": 4096,
-                    "response_format": {"type": "json_object"},
+                    "response_format": self.response_format,
                 },
             )
             resp.raise_for_status()
@@ -143,19 +165,22 @@ class OpenAICompatibleClient:
             if exc.response.status_code in {408, 502, 504}:
                 raise LLMRequestUncertain(
                     f"model request returned HTTP {exc.response.status_code}; "
-                    "verify llama.cpp is idle before restarting SignalFeed"
+                    "verify the model backend is idle before resuming"
                 ) from exc
-            raise LLMError(f"model request failed: {exc}") from exc
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-            raise LLMError(f"model request failed: {exc}") from exc
+            status = exc.response.status_code
+            raise LLMBackendError(
+                f"HTTP {status}", retryable=status == 429 or 500 <= status < 600,
+            ) from exc
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise LLMBackendError(type(exc).__name__) from exc
         except httpx.RequestError as exc:
             raise LLMRequestUncertain(
                 f"model request interrupted ({type(exc).__name__}); "
-                "verify llama.cpp is idle before restarting SignalFeed"
+                "verify the model backend is idle before resuming"
             ) from exc
         try:
             payload = resp.json()
             raw = payload["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"unexpected model response shape: {exc}") from exc
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMError("unexpected model response shape") from None
         return parse_evaluation(raw)

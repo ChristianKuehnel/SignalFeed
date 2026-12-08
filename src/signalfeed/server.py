@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 RSS_MEDIA_TYPE = "application/rss+xml"
+STATUS_FILENAME = "status.json"
 
 
 class _ThreadingHTTPServer(ThreadingHTTPServer):
@@ -27,22 +28,27 @@ class FeedServer:
         port: int,
         feeds: dict[str, Path],
         base_url: str = "",
+        status_path: Path | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.feeds = feeds
         self.base_url = base_url
+        self.status_path = status_path
         self._httpd: _ThreadingHTTPServer | None = None
 
     def _handler(self):
         feeds = self.feeds
         base_url = self.base_url
+        status_path = self.status_path
 
         class Handler(BaseHTTPRequestHandler):
-            def _send(self, code: int, media_type: str, body: bytes) -> None:
+            def _send(self, code: int, media_type: str, body: bytes, *, no_cache: bool = False) -> None:
                 self.send_response(code)
                 self.send_header("Content-Type", media_type)
                 self.send_header("Content-Length", str(len(body)))
+                if no_cache:
+                    self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -50,6 +56,15 @@ class FeedServer:
                 path = self.path.split("?", 1)[0]
                 if path in ("/health", "/healthz"):
                     self._send(200, "text/plain; charset=utf-8", b"ok")
+                    return
+                if path == f"/{STATUS_FILENAME}" and status_path is not None:
+                    try:
+                        body = status_path.read_bytes()
+                    except OSError:
+                        self._send(503, "application/json", b'{"error":"status unavailable"}',
+                                   no_cache=True)
+                        return
+                    self._send(200, "application/json; charset=utf-8", body, no_cache=True)
                     return
                 if path in ("/", "/index.json"):
                     payload = {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import logging
 import signal
 import sys
@@ -18,9 +19,10 @@ import httpx
 from .config import ConfigError, load_app_config, settings_from_env
 from .db import Database
 from .feeds import RequestPacer
-from .llm import LLMRequestUncertain, OpenAICompatibleClient
+from .llm import OpenAICompatibleClient
 from .pipeline import CycleSummary, Pipeline
-from .server import FeedServer
+from .publisher import write_atomic
+from .server import STATUS_FILENAME, FeedServer
 
 log = logging.getLogger("signalfeed")
 
@@ -46,6 +48,9 @@ def _setup_logging(verbose: bool) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stdout,
     )
+    # Request logs can contain private feed URLs and their query strings.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _load_config_keep_last(path, last):
@@ -69,10 +74,13 @@ class _Service:
             model=settings.llm_model,
             api_key=settings.llm_api_key,
             timeout=float(settings.llm_timeout_seconds),
+            json_schema=settings.llm_json_schema,
         )
         self.feed_files: dict[str, object] = {}
         self._server: FeedServer | None = None
         self._last_config = None
+        self._last_progress = None
+        self._status_retry_at = 0.0
 
     def _refresh_feed_map(self, config) -> None:
         files = {
@@ -92,6 +100,7 @@ class _Service:
             port=self.settings.http_port,
             feeds=self.feed_files,
             base_url=self.settings.public_base_url,
+            status_path=self.settings.output_dir / STATUS_FILENAME,
         )
         self._server.start_serving()
         log.info("serving feeds on port %d", self._server.port)
@@ -117,8 +126,28 @@ class _Service:
         config = self._reload()
         if config is None:
             return False
-        self._pipeline(config, self.db, stopping).run_cycle()
+        pipeline = self._pipeline(config, self.db, stopping)
+        pipeline.run_cycle()
+        self._write_progress(pipeline)
         return True
+
+    def _write_progress(self, pipeline: Pipeline, *, evaluating: bool = False) -> None:
+        now = monotonic()
+        if now < self._status_retry_at:
+            return
+        progress = pipeline.progress(evaluating=evaluating)
+        if progress == self._last_progress:
+            return
+        payload = {"updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   **progress}
+        try:
+            write_atomic(self.settings.output_dir / STATUS_FILENAME,
+                         json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        except OSError as exc:
+            log.warning("processing status write failed (%s); retry in 30s", type(exc).__name__)
+            self._status_retry_at = now + 30
+        else:
+            self._last_progress = progress
 
     def run(self, stop: Event) -> None:
         """One scheduler, one source worker and exactly one model worker."""
@@ -152,11 +181,12 @@ class _Service:
                     wake.clear()
                     now = monotonic()
                     refresh = False
-                    if poll is not None and poll.done():
+                    polled = poll is not None and poll.done()
+                    if polled:
                         summary = poll.result()
-                        log.info("poll done: sources=%d new=%d excluded=%d duplicates=%d",
+                        log.info("poll done: sources=%d new=%d excluded=%d duplicates=%d errors=%d",
                                  summary.sources, summary.new_items, summary.excluded,
-                                 summary.duplicates)
+                                 summary.duplicates, len(summary.errors))
                         poll = None
                         next_model_check = now
                     if poll is None and now >= next_poll:
@@ -172,17 +202,20 @@ class _Service:
 
                     if publisher is not None:
                         # The scheduler alone writes RSS files and consumes digest slots.
-                        publication = CycleSummary()
-                        publisher.publish(publication, refresh=refresh, bootstrap=True)
-                        if publication.urgent_published or publication.digest_published:
-                            log.info("published: urgent=%d digest=%d",
-                                     publication.urgent_published, publication.digest_published)
+                        publisher.publish(CycleSummary(), refresh=refresh, bootstrap=True)
                     if evaluation is not None and evaluation.done():
-                        result = evaluation.result()  # A possibly in-flight request stops the service.
+                        result = evaluation.result()
                         evaluation = None
-                        next_model_check = now if result is not None else now + 1
-                    if config is not None and evaluation is None and now >= next_model_check:
-                        evaluation = submit(model, config, evaluate)
+                        next_model_check = now if polled or result is not None else now + 1
+                    if publisher is not None:
+                        if evaluation is None and now >= next_model_check:
+                            if publisher.model_ready():
+                                evaluation = submit(model, config, evaluate)
+                            else:
+                                next_model_check = now + 1
+                        self._write_progress(
+                            publisher, evaluating=evaluation is not None and not evaluation.done()
+                        )
                     # Check the wall clock even when an HTTP or model request is blocked.
                     wake.wait(min(1, max(0, next_poll - monotonic())) if poll is None else 1)
             finally:
@@ -193,6 +226,8 @@ class _Service:
             publisher.publish(CycleSummary(), refresh=False, bootstrap=True)
         if evaluation is not None:
             evaluation.result()
+        if publisher is not None:
+            self._write_progress(publisher)
 
     def close(self) -> None:
         if self._server:
@@ -247,6 +282,20 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_resume_model(args: argparse.Namespace) -> int:
+    settings = settings_from_env()
+    with _instance_lock(settings.data_dir):
+        db = Database(settings.data_dir / "signalfeed.db")
+        try:
+            if db.resume_model():
+                log.info("model block cleared; start the worker to resume evaluation")
+            else:
+                log.info("model evaluation was not blocked")
+        finally:
+            db.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="signalfeed")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -254,16 +303,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run", help="run the service loop (poll, evaluate, publish, serve)")
     sub.add_parser("once", help="run a single cycle and exit")
     sub.add_parser("check-config", help="validate config.yaml and print a summary")
+    resume = sub.add_parser("resume-model", help="clear a model block while the worker is stopped")
+    resume.add_argument("--backend-idle", action="store_true", required=True,
+                        help="confirm that the previous inference is no longer running")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose)
-    dispatch = {"run": _cmd_run, "once": _cmd_once, "check-config": _cmd_check_config}
+    dispatch = {"run": _cmd_run, "once": _cmd_once, "check-config": _cmd_check_config,
+                "resume-model": _cmd_resume_model}
     try:
         return dispatch[args.command](args)
-    except (ValueError, KeyError, OSError, ServiceAlreadyRunning, LLMRequestUncertain) as exc:
+    except (ValueError, KeyError, OSError, ServiceAlreadyRunning) as exc:
         log.error("%s", exc)
         return 1
 

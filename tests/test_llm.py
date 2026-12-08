@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -34,6 +35,26 @@ def test_parse_missing_object_raises():
 def test_parse_invalid_schema_raises():
     with pytest.raises(LLMError):
         parse_evaluation('{"keep": true, "score": 99}')  # score out of range
+
+
+@pytest.mark.parametrize("score", ["0", '"8"', "true"])
+def test_parse_does_not_coerce_score(score):
+    with pytest.raises(LLMError, match="schema validation"):
+        parse_evaluation(f'{{"keep": false, "score": {score}}}')
+
+
+def test_client_can_request_json_schema(respx_mock):
+    route = respx_mock.post("http://llm.test/v1/chat/completions").respond(
+        200, json={"choices": [{"message": {"content": '{"keep": false, "score": 1}'}}]}
+    )
+    with httpx.Client() as http:
+        client = OpenAICompatibleClient("http://llm.test/v1", "model", http_client=http,
+                                        json_schema=True)
+        assert client.evaluate("sys", "usr").score == 1
+    fmt = json.loads(route.calls.last.request.content)["response_format"]
+    assert fmt["type"] == "json_schema"
+    score = fmt["json_schema"]["schema"]["properties"]["score"]
+    assert (score["minimum"], score["maximum"]) == (1, 10)
 
 
 def test_client_posts_and_parses(respx_mock):

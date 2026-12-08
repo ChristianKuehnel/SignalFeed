@@ -7,6 +7,7 @@ for schedule bookkeeping. Configuration never enters the database.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -52,6 +53,13 @@ CREATE TABLE IF NOT EXISTS state (
 CREATE TABLE IF NOT EXISTS pending_articles (
     dedup_key TEXT PRIMARY KEY,
     teaser TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_retries (
+    dedup_key TEXT PRIMARY KEY,
+    invalid_attempts INTEGER NOT NULL,
+    next_attempt_at TEXT,
+    reason TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS processing_errors (
@@ -106,7 +114,8 @@ class Database:
         if initialize:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # A committed in-flight marker must survive a crash before the next start.
+        self._conn.execute("PRAGMA synchronous=FULL")
 
     def close(self) -> None:
         self._conn.close()
@@ -185,13 +194,15 @@ class Database:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def pending(self, cutoff: datetime, retry_before: datetime) -> Iterator[FeedItem]:
+    def pending(self, cutoff: datetime, now: datetime, retry_before: datetime) -> Iterator[FeedItem]:
         rows = self._conn.execute(
             """SELECT a.*, p.teaser FROM pending_articles p JOIN articles a USING (dedup_key)
+               LEFT JOIN model_retries r USING (dedup_key)
                WHERE a.status='failed' AND COALESCE(a.published_at, a.first_seen_at) >= ?
-                 AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= ?)
-               ORDER BY a.last_attempt_at IS NOT NULL, a.rowid""",
-            (_iso(cutoff), _iso(retry_before)),
+                 AND ((r.dedup_key IS NULL AND (a.last_attempt_at IS NULL OR a.last_attempt_at <= ?))
+                      OR r.next_attempt_at <= ?)
+               ORDER BY COALESCE(r.next_attempt_at, a.first_seen_at), a.rowid""",
+            (_iso(cutoff), _iso(retry_before), _iso(now)),
         )
         try:
             for row in rows:
@@ -215,12 +226,12 @@ class Database:
         why_it_matters: str,
         last_attempt_at: datetime,
     ) -> None:
-        self._conn.execute(
+        row = self._conn.execute(
             """
             UPDATE articles SET
                 status='evaluated', keep=?, score=?, urgent=?,
                 title_de=?, summary_html=?, why_it_matters=?, last_attempt_at=?
-            WHERE dedup_key=?
+            WHERE dedup_key=? RETURNING target_feed
             """,
             (
                 int(keep),
@@ -232,17 +243,62 @@ class Database:
                 _iso(last_attempt_at),
                 dedup_key,
             ),
-        )
+        ).fetchone()
         self._conn.execute("DELETE FROM pending_articles WHERE dedup_key=?", (dedup_key,))
+        self._conn.execute("DELETE FROM model_retries WHERE dedup_key=?", (dedup_key,))
+        self._delete_state("model:in_flight", "model:backoff")
+        self._put_state(f"last_evaluated:{row['target_feed']}", _iso(last_attempt_at))
         self._conn.commit()
 
-    def mark_failed(self, dedup_key: str, last_attempt_at: datetime) -> None:
-        self._conn.execute(
-            "UPDATE articles SET status='failed', last_attempt_at=? "
-            "WHERE dedup_key=? AND status != 'evaluated'",
-            (_iso(last_attempt_at), dedup_key),
-        )
-        self._conn.commit()
+    def begin_model_request(self, dedup_key: str, now: datetime) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO state VALUES ('model:in_flight', ?)",
+                (json.dumps({"article": dedup_key, "started_at": _iso(now)}),),
+            )
+        return cur.rowcount == 1
+
+    def model_state(self) -> dict:
+        return {
+            key.removeprefix("model:"): json.loads(value)
+            for key, value in self._conn.execute(
+                "SELECT key, value FROM state WHERE key IN ('model:in_flight', 'model:backoff')"
+            )
+        }
+
+    def invalid_attempts(self, dedup_key: str) -> int | None:
+        """Return the invalid-reply count, or None for a never-deferred article."""
+        row = self._conn.execute(
+            "SELECT invalid_attempts FROM model_retries WHERE dedup_key=?", (dedup_key,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def defer_model_request(
+        self, dedup_key: str, now: datetime, reason: str, next_attempt: datetime | None,
+        *, invalid_attempts: int, uncertain: bool = False, backoff: dict | None = None,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE articles SET last_attempt_at=? WHERE dedup_key=?", (_iso(now), dedup_key)
+            )
+            self._conn.execute(
+                """INSERT INTO model_retries VALUES (?, ?, ?, ?)
+                   ON CONFLICT(dedup_key) DO UPDATE SET
+                   invalid_attempts=excluded.invalid_attempts, next_attempt_at=excluded.next_attempt_at,
+                   reason=excluded.reason""",
+                (dedup_key, invalid_attempts, _iso(next_attempt), reason),
+            )
+            if not uncertain:
+                self._delete_state("model:in_flight", "model:backoff")
+            if backoff is not None:
+                self._put_state("model:backoff", json.dumps(backoff))
+
+    def resume_model(self) -> bool:
+        with self._conn:
+            if not self._delete_state("model:in_flight"):
+                return False
+            self._delete_state("model:backoff")
+        return True
 
     def unpublished_kept(
         self, target_feed: str, only_urgent: bool
@@ -254,12 +310,20 @@ class Database:
         ):
             yield self._row(row)
 
-    def publish(self, dedup_key: str, published_at_feed: datetime) -> None:
-        self._conn.execute(
-            "UPDATE articles SET published_at_feed=? WHERE dedup_key=?",
-            (_iso(published_at_feed), dedup_key),
-        )
-        self._conn.commit()
+    def publish(self, dedup_key: str, published_at_feed: datetime, target_feed: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE articles SET published_at_feed=? WHERE dedup_key=?",
+                (_iso(published_at_feed), dedup_key),
+            )
+            self._put_state(f"rss_pending:{target_feed}", "1")
+
+    def record_feed_write(self, target_feed: str, now: datetime) -> None:
+        with self._conn:
+            self._put_state(f"last_feed_write:{target_feed}", _iso(now))
+            self._delete_state(f"write_error:{target_feed}")
+            if self._delete_state(f"rss_pending:{target_feed}"):
+                self._put_state(f"last_publication:{target_feed}", _iso(now))
 
     def feed_items(
         self,
@@ -315,7 +379,8 @@ class Database:
                    ) VALUES (?, '', ?, '', '', ?, ?, 'evaluated', 1, 0, ?, ?, ?)""",
                 (f"errors:{feed_id}:{slot}", target_feed, title, _iso(now), title, body, _iso(now)),
             )
-            self.set_state(f"error_report_date:{target_feed}", slot.isoformat())
+            self._put_state(f"error_report_date:{target_feed}", slot.isoformat())
+            self._put_state(f"rss_pending:{target_feed}", "1")
         return True
 
     def prune_summaries(self, older_than: datetime) -> int:
@@ -369,9 +434,16 @@ class Database:
         return row["value"] if row else None
 
     def set_state(self, key: str, value: str) -> None:
+        with self._conn:
+            self._put_state(key, value)
+
+    def _put_state(self, key: str, value: str) -> None:
         self._conn.execute(
             "INSERT INTO state (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
         )
-        self._conn.commit()
+
+    def _delete_state(self, *keys: str) -> int:
+        placeholders = ", ".join("?" for _ in keys)
+        return self._conn.execute(f"DELETE FROM state WHERE key IN ({placeholders})", keys).rowcount

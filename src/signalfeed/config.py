@@ -142,6 +142,7 @@ class Settings:
     max_feed_items: int
     public_base_url: str = ""
     source_request_delay_seconds: int = 1
+    llm_json_schema: bool = False
 
     @property
     def http_enabled(self) -> bool:
@@ -187,6 +188,7 @@ def settings_from_env(environ: dict[str, str] | None = None) -> Settings:
         max_feed_items=number("MAX_FEED_ITEMS", 100),
         public_base_url=env.get("PUBLIC_BASE_URL", ""),
         source_request_delay_seconds=number("SOURCE_REQUEST_DELAY_SECONDS", 1, 0),
+        llm_json_schema=env.get("LLM_JSON_SCHEMA") == "1",
     )
 
 

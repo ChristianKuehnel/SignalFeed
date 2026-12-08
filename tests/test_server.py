@@ -74,3 +74,23 @@ def test_feed_not_ready_is_404(tmp_path):
             assert err.code == 404
     finally:
         server.shutdown()
+
+
+def test_http_health_is_independent_of_processing_status(tmp_path):
+    path = _write_feed(tmp_path)
+    status = path.parent / "status.json"
+    server = FeedServer("127.0.0.1", 0, {path.name: path}, status_path=status)
+    server.start_serving()
+    try:
+        base = f"http://127.0.0.1:{server.port}"
+        assert urllib.request.urlopen(f"{base}/health").read() == b"ok"
+        try:
+            urllib.request.urlopen(f"{base}/status.json")
+            assert False, "expected 503 until the worker writes a status"
+        except urllib.error.HTTPError as err:
+            assert err.code == 503
+        status.write_text('{"model":{"state":"blocked"}}')
+        assert urllib.request.urlopen(f"{base}/status.json").read() == status.read_bytes()
+        assert urllib.request.urlopen(f"{base}/{path.name}").read() == path.read_bytes()
+    finally:
+        server.shutdown()
