@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
+from io import BytesIO
 from threading import Lock
 from time import monotonic, sleep
 from typing import Iterable
@@ -148,7 +149,7 @@ def items_from_source(
     payloads and makes error handling explicit.
     """
     base = feed_url or source.url
-    parsed = feedparser.parse(raw, response_headers={
+    parsed = feedparser.parse(BytesIO(raw), response_headers={
         "content-location": base, "content-type": "application/xml",
     })
     if not parsed.version.startswith(("rss", "atom")):
