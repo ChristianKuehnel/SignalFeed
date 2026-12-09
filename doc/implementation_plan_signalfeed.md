@@ -52,12 +52,23 @@ This plan records the agreed first delivery. Where it differs from the original
 5. Add automated tests with fixture feeds, a fake model, a deterministic clock,
    real SQLite and an HTTP smoke test. Build a non-root container and document
    deployment, including the private HTTP endpoint opt-in.
-6. Manual acceptance: run the container with rootless Podman, use the model ID
-   from the actual llama.cpp server, subscribe to both feeds in Nextcloud News,
-   and confirm feed updates in an iOS client. Nextcloud's own polling interval
-   and iOS sync add latency; urgent RSS publication is not a push notification.
+6. Perform and record the manual end-to-end acceptance below.
 
-   **Status:** The operator confirmed that SignalFeed works in their setup;
-   filter rules still need tuning. The full acceptance sequence with rootless
-   Podman, llama.cpp, both feeds in Nextcloud News, and iOS was not separately
-   confirmed.
+## Manual acceptance record
+
+**Reported result:** The operator confirmed that SignalFeed works in their
+setup. Filter rules still need tuning. The individual checks below have not
+been separately confirmed, so the full end-to-end acceptance remains open.
+
+| Check | Pass criterion | Result |
+| --- | --- | --- |
+| Rootless deployment | SignalFeed runs under rootless Podman with a read-only configuration mount and persistent data and output volumes. | Not confirmed |
+| Live model | The worker uses the model ID reported by the actual llama.cpp server and successfully evaluates a fresh article. | Not confirmed |
+| Both RSS feeds | A fresh, relevant article is published to each configured feed and both feeds are reachable from the Nextcloud server. | Not confirmed |
+| Nextcloud News | Both subscriptions import their new articles on a subsequent refresh. | Not confirmed |
+| iOS client | The same new articles appear in the iOS client after synchronization. | Not confirmed |
+
+Record the test date, container tag or digest, model ID, and the result for
+each check. Use a fresh article per feed to distinguish an update from
+cached content. Nextcloud's polling interval and iOS synchronization can
+add latency; urgent RSS publication is not a push notification.
