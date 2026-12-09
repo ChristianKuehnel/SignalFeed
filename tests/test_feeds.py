@@ -3,12 +3,13 @@ from __future__ import annotations
 import re
 from io import BytesIO
 
+import httpx
 import pytest
 
 from conftest import ATOM_FEED, RSS_FEED
 from signalfeed import feeds
 from signalfeed.config import SourceDefinition
-from signalfeed.feeds import SourceError, items_from_source, normalize_url
+from signalfeed.feeds import SourceError, fetch_feed, fetch_full_text, items_from_source, normalize_url
 
 SRC = SourceDefinition(
     id="src", name="Source", url="https://news.example.com/rss",
@@ -79,10 +80,32 @@ def test_empty_feed_yields_no_items():
     assert items_from_source(SRC, xml) == []
 
 
-def test_pacing_shared_by_feed_full_text_and_redirects():
-    import httpx
+def test_invalid_entry_url_does_not_discard_other_items(monkeypatch):
+    entries = [
+        {"title": "Bad port", "link": "https://news.example.com:65536/story"},
+        {"title": "Good article", "link": "/story"},
+    ]
+    monkeypatch.setattr(
+        feeds.feedparser, "parse",
+        lambda *args, **kwargs: feeds.feedparser.FeedParserDict(version="rss20", entries=entries),
+    )
 
-    from signalfeed.feeds import RequestPacer, fetch_feed, fetch_full_text
+    assert [item.title for item in items_from_source(SRC, b"")] == ["Good article"]
+
+
+def test_invalid_redirect_is_a_source_error_and_full_text_falls_back():
+    def redirect(request):
+        assert request.url.host == "news.example.com"
+        return httpx.Response(302, headers={"Location": "https://news.example.com:65536/"})
+
+    with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
+        with pytest.raises(SourceError, match="invalid HTTPS URL"):
+            fetch_feed(client, SRC, "test")
+        assert fetch_full_text(client, SRC.url, "test") is None
+
+
+def test_pacing_shared_by_feed_full_text_and_redirects():
+    from signalfeed.feeds import RequestPacer
 
     now = 0.0
     starts = []
