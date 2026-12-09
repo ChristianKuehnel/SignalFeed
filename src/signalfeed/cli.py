@@ -18,6 +18,7 @@ import httpx
 
 from .config import ConfigError, load_app_config, settings_from_env
 from .db import Database
+from .fetch_transport import PublicFetchTransport
 from .feeds import RequestPacer
 from .llm import OpenAICompatibleClient
 from .pipeline import CycleSummary, Pipeline
@@ -65,7 +66,7 @@ class _Service:
     def __init__(self, settings):
         self.settings = settings
         self.db = Database(settings.data_dir / "signalfeed.db")
-        self.http = httpx.Client(timeout=30.0)
+        self.http = httpx.Client(timeout=30.0, transport=PublicFetchTransport(), trust_env=False)
         self.pacer = RequestPacer(settings.source_request_delay_seconds)
         # The LLM gets its own client with a long timeout: local 27B models
         # can take well over a minute per article, far longer than a feed fetch.

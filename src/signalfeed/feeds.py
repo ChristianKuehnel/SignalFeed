@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
 from io import BytesIO
+from ipaddress import ip_address
 from threading import Lock
 from time import monotonic, sleep
 from typing import Iterable
@@ -41,7 +42,7 @@ class RequestPacer:
         if not self.delay:
             yield
             return
-        hostname = httpx.URL(url).raw_host.decode("ascii").lower().rstrip(".")
+        hostname = _fetch_host(url)
         with self._lock:
             if hostname not in self._hosts:
                 self._hosts[hostname] = Lock(), []
@@ -198,11 +199,25 @@ def _resolve_https_url(url: str, base: str | None = None) -> str:
     raise SourceError("invalid HTTPS URL")
 
 
+def _fetch_host(url: str) -> str:
+    host = httpx.URL(url).raw_host.decode("ascii").lower().removesuffix(".")
+    try:
+        return str(ip_address(host))
+    except ValueError:
+        return host
+
+
 def _download(
     client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None,
+    allowed_hosts: tuple[str, ...],
 ) -> tuple[bytes, str]:
     url = _resolve_https_url(url)
     for _ in range(6):
+        host = _fetch_host(url)
+        if not any(host == pattern or (
+            pattern.startswith("*.") and host.endswith(pattern[1:])
+        ) for pattern in allowed_hosts):
+            raise SourceError("fetch destination is not an allowed host for this source")
         pace = pacer.request(url) if pacer else nullcontext()
         with pace, client.stream("GET", url, headers={"User-Agent": user_agent},
                                  follow_redirects=False) as response:
@@ -223,16 +238,20 @@ def fetch_feed(
     client: httpx.Client, source: SourceDefinition, user_agent: str,
     pacer: RequestPacer | None = None,
 ) -> tuple[bytes, str]:
-    return _download(client, source.url, user_agent, pacer)
+    host = _fetch_host(_resolve_https_url(source.url))
+    return _download(client, source.url, user_agent, pacer, (host, *source.allowed_feed_hosts))
 
 
 def fetch_full_text(
-    client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None = None,
+    client: httpx.Client, source: SourceDefinition, url: str, user_agent: str,
+    pacer: RequestPacer | None = None,
 ) -> str | None:
     """Extract main article text; returns None on any failure so callers can
     fall back to the feed teaser."""
     try:
-        body, final_url = _download(client, url, user_agent, pacer)
+        host = _fetch_host(_resolve_https_url(source.url))
+        body, final_url = _download(client, url, user_agent, pacer,
+                                    (host, *source.allowed_article_hosts))
     except (httpx.HTTPError, SourceError):
         return None
     try:

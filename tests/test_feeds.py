@@ -101,7 +101,30 @@ def test_invalid_redirect_is_a_source_error_and_full_text_falls_back():
     with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
         with pytest.raises(SourceError, match="invalid HTTPS URL"):
             fetch_feed(client, SRC, "test")
-        assert fetch_full_text(client, SRC.url, "test") is None
+        assert fetch_full_text(client, SRC, SRC.url, "test") is None
+
+
+def test_source_host_policy_checks_start_and_redirect_targets():
+    source = SRC.model_copy(update={
+        "allowed_feed_hosts": ["feeds.example.com"],
+        "allowed_article_hosts": ["*.publisher.example"],
+    })
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.host)
+        if request.url.path == "/rss":
+            return httpx.Response(302, headers={"Location": "https://feeds.example.com/feed"})
+        if request.url.path == "/article":
+            return httpx.Response(302, headers={"Location": "https://other.example.com/story"})
+        return httpx.Response(200, content=RSS_FEED)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        assert fetch_feed(client, source, "test")[1] == "https://feeds.example.com/feed"
+        assert fetch_full_text(client, source, "https://feeds.example.com/article", "test") is None
+        assert fetch_full_text(client, source, "https://news.publisher.example/article", "test") is None
+        assert fetch_full_text(client, source, "https://notpublisher.example/article", "test") is None
+    assert requests == ["news.example.com", "feeds.example.com", "news.publisher.example"]
 
 
 def test_pacing_shared_by_feed_full_text_and_redirects():
@@ -123,10 +146,11 @@ def test_pacing_shared_by_feed_full_text_and_redirects():
         return httpx.Response(403)
 
     pacer = RequestPacer(2, clock=lambda: now, wait=advance)
+    source = SRC.model_copy(update={"allowed_article_hosts": ["other.example.com"]})
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
-        fetch_feed(http, SRC, "test", pacer)
-        fetch_full_text(http, "https://other.example.com/article", "test", pacer)
-        fetch_full_text(http, "https://news.example.com/article", "test", pacer)
+        fetch_feed(http, source, "test", pacer)
+        fetch_full_text(http, source, "https://other.example.com/article", "test", pacer)
+        fetch_full_text(http, source, "https://news.example.com/article", "test", pacer)
     assert starts == [
         ("news.example.com", 0), ("news.example.com", 2),
         ("other.example.com", 2), ("news.example.com", 4),

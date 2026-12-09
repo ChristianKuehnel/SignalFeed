@@ -13,6 +13,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import time
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -48,6 +49,8 @@ class SourceDefinition(BaseModel):
     type: Literal["rss", "atom", "scraper_or_rss_bridge"] = "rss"
     target_feed: str
     fetch_full_text: bool = False
+    allowed_feed_hosts: list[str] = Field(default_factory=list)
+    allowed_article_hosts: list[str] = Field(default_factory=list)
     exclude_title_patterns: list[str] = Field(default_factory=list)
     prompt: str = ""
 
@@ -58,6 +61,26 @@ class SourceDefinition(BaseModel):
         if parts.scheme != "https" or not parts.hostname or parts.username is not None:
             raise ValueError("feed URL must be HTTPS without credentials")
         return value
+
+    @field_validator("allowed_feed_hosts", "allowed_article_hosts")
+    @classmethod
+    def _valid_host_patterns(cls, values: list[str]) -> list[str]:
+        patterns = []
+        for value in values:
+            pattern = value.lower().removesuffix(".")
+            host = pattern.removeprefix("*.")
+            if host == pattern:
+                try:
+                    patterns.append(str(ip_address(host)))
+                    continue
+                except ValueError:
+                    pass
+            labels = host.split(".")
+            if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                   for label in labels) or (host != pattern and len(labels) < 2):
+                raise ValueError("use a hostname, IP address, or *.example.com")
+            patterns.append(pattern)
+        return patterns
 
     @field_validator("exclude_title_patterns")
     @classmethod
