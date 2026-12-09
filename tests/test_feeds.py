@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 
 import pytest
 
 from conftest import ATOM_FEED, RSS_FEED
+from signalfeed import feeds
 from signalfeed.config import SourceDefinition
 from signalfeed.feeds import SourceError, items_from_source, normalize_url
 
@@ -24,6 +26,18 @@ def test_parses_rss_items():
     assert first.summary == "Teaser one"
     assert first.published is not None
     assert first.matches_exclusion is False
+
+
+def test_passes_feed_bytes_to_parser_as_a_stream(monkeypatch):
+    parse = feeds.feedparser.parse
+
+    def parse_stream(stream, **kwargs):
+        assert isinstance(stream, BytesIO)
+        return parse(stream, **kwargs)
+
+    monkeypatch.setattr(feeds.feedparser, "parse", parse_stream)
+
+    assert len(items_from_source(SRC, RSS_FEED.encode())) == 3
 
 
 def test_parses_atom_items():
