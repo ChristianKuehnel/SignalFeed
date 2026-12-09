@@ -114,6 +114,15 @@ Feed and article downloads share a one-second minimum interval per hostname,
 including redirects. Adjust it with
 `SOURCE_REQUEST_DELAY_SECONDS`.
 
+The hostname in each source's `url` is allowed for both feed and article
+downloads. Add any additional feed redirect hosts to `allowed_feed_hosts` and
+other article hosts or article redirect hosts to `allowed_article_hosts` on
+that source. These lists accept exact hostnames or patterns such as
+`*.example.com`, which covers subdomains but not `example.com` itself. Fetches
+use direct HTTPS connections to public IP addresses only, so private RSS
+bridges and environment-configured fetch proxies are not supported. The model
+endpoint is configured separately and can still be on a private network.
+
 ## Development
 
 ```sh

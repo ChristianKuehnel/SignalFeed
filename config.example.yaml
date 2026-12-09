@@ -40,6 +40,10 @@ sources:
     # Must match a key under global_config.feeds.
     target_feed: "curated_news"
     fetch_full_text: false
+    # The source URL's hostname is allowed for both request types.
+    # Add other public hostnames only if this source needs them.
+    allowed_feed_hosts: []
+    allowed_article_hosts: []
     # Regular expressions matched against article titles; use [] to disable.
     exclude_title_patterns:
       - '^Anzeige:'

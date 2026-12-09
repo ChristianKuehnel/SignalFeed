@@ -268,7 +268,7 @@ class Pipeline:
         source = self.sources[item.source_id, item.target_feed]
         text = item.summary
         if source.fetch_full_text:
-            full = fetch_full_text(self.http, item.link, self.settings.user_agent, self.pacer)
+            full = fetch_full_text(self.http, source, item.link, self.settings.user_agent, self.pacer)
             if full:
                 text = full
         if self.stopping():
