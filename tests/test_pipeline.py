@@ -142,6 +142,50 @@ def test_urgent_published_immediately_standard_waits_for_next_slot(
     assert s4.digest_published >= 1
 
 
+def test_restart_before_todays_digest_catches_up_the_first_missed_slot(settings, db, http, clock):
+    config = feed_config()
+    clock.advance(hours=-6, minutes=-1)  # 06:59 Madrid, before the first digest.
+    llm = FakeLLM([ev(title="Ready before digest"), ev(title="Ready after digest")])
+    pipeline = make(settings, config, db, llm, http, clock)
+    with respx.mock:
+        respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
+        summary = pipeline.collect()
+    assert pipeline.evaluate_next(summary)
+    pipeline.publish(summary, bootstrap=True)
+    assert summary.digest_published == 0
+
+    # Persist a late result without running publication at the missed slot.
+    clock.advance(minutes=2)
+    assert pipeline.evaluate_next(summary)
+    assert db.get_state("digest_date:makro") is None
+
+    clock.advance(hours=23, minutes=29)  # 06:30 Madrid the next day.
+    reopened = Database(db.path)
+    try:
+        pipeline = make(settings, config, reopened, FakeLLM([]), http, clock)
+        path = settings.output_dir / "feed_makro.xml"
+
+        def titles():
+            return [item.findtext("title") for item in ElementTree.parse(path).findall("./channel/item")]
+
+        caught_up = CycleSummary()
+        pipeline.publish(caught_up, bootstrap=True)
+        assert caught_up.digest_published == 1
+        assert reopened.get_state("digest_date:makro") == "2026-12-02"
+        assert titles() == ["Ready before digest · Source"]
+        repeat = CycleSummary()
+        pipeline.publish(repeat, refresh=False, bootstrap=True)
+        assert repeat.digest_published == 0
+
+        clock.advance(minutes=30)
+        next_digest = CycleSummary()
+        pipeline.publish(next_digest, refresh=False, bootstrap=True)
+        assert next_digest.digest_published == 1
+        assert titles() == ["Ready after digest · Source", "Ready before digest · Source"]
+    finally:
+        reopened.close()
+
+
 def test_failed_item_is_retried_next_cycle(settings, db, http, clock):
     config = feed_config()
     one = FakeLLM([LLMError("boom"), ev(urgent=False, score=8)])

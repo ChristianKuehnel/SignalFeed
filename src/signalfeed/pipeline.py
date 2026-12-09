@@ -346,21 +346,36 @@ class Pipeline:
         bootstrap: bool = False,
     ) -> int:
         now = self._now()
+        zone = ZoneInfo(self.settings.timezone_name)
+        slot = _digest_date(now, self.settings)
+        slot_key = slot.isoformat()
+        before_today_slot = now.astimezone(zone).time() < self.settings.digest_time
         written = 0
         for feed_key, feed in self.config.global_config.feeds.items():
             digest_key = f"digest_date:{feed_key}"
             for row in list(self.db.unpublished_kept(feed_key, only_urgent=True)):
                 self.db.publish(row.dedup_key, now, feed_key)
                 summary.urgent_published += 1
-            if not urgent_only and self._digest_due(digest_key, now):
-                rows = list(self.db.unpublished_kept(feed_key, only_urgent=False))
-                for row in rows:
-                    self.db.publish(row.dedup_key, now, feed_key)
-                    summary.digest_published += 1
-                if rows or not bootstrap or self.db.get_state(digest_key):
-                    self.db.set_state(digest_key, _digest_date(now, self.settings).isoformat())
+            if not urgent_only:
+                last_slot = self.db.get_state(digest_key)
+                if last_slot is None or last_slot < slot_key:
+                    # Before today's slot, a feed without a digest record may have
+                    # missed its first digest. Only recover results ready at that slot.
+                    first_catch_up = last_slot is None and before_today_slot
+                    cutoff = (
+                        datetime.combine(slot, self.settings.digest_time, zone).astimezone(timezone.utc)
+                        if first_catch_up else None
+                    )
+                    rows = list(self.db.unpublished_kept(
+                        feed_key, only_urgent=False, evaluated_by=cutoff
+                    ))
+                    for row in rows:
+                        self.db.publish(row.dedup_key, now, feed_key)
+                        summary.digest_published += 1
+                    if rows or (not first_catch_up and (not bootstrap or last_slot is not None)):
+                        self.db.set_state(digest_key, slot_key)
             if not urgent_only and self._digest_due(f"error_report_date:{feed_key}", now):
-                self.db.publish_error_report(feed_key, _digest_date(now, self.settings), now)
+                self.db.publish_error_report(feed_key, slot, now)
             pending = self.db.get_state(f"rss_pending:{feed_key}")
             retry_at = self._write_retry_at.get(feed_key)
             if (pending or refresh or retry_at) and (retry_at is None or now >= retry_at):

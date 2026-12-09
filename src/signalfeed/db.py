@@ -301,13 +301,15 @@ class Database:
         return True
 
     def unpublished_kept(
-        self, target_feed: str, only_urgent: bool
+        self, target_feed: str, only_urgent: bool, *, evaluated_by: datetime | None = None,
     ) -> Iterator[ArticleRow]:
-        for row in self._conn.execute(
-            """SELECT * FROM articles WHERE target_feed = ? AND status='evaluated'
-               AND keep=1 AND urgent=? AND published_at_feed IS NULL""",
-            (target_feed, int(only_urgent)),
-        ):
+        query = """SELECT * FROM articles WHERE target_feed = ? AND status='evaluated'
+                   AND keep=1 AND urgent=? AND published_at_feed IS NULL"""
+        params = (target_feed, int(only_urgent))
+        if evaluated_by is not None:
+            query += " AND last_attempt_at <= ?"
+            params += (_iso(evaluated_by),)
+        for row in self._conn.execute(query, params):
             yield self._row(row)
 
     def publish(self, dedup_key: str, published_at_feed: datetime, target_feed: str) -> None:

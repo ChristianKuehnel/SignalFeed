@@ -19,9 +19,13 @@ This plan records the agreed first delivery. Where it differs from the original
   response. Transient failures leave the article eligible for a later poll.
   Endpoint and model ID are local environment settings. Send exactly one
   model request at a time; the next request waits for the response. A process
-  lock prevents a second worker from sharing the same data directory. On an
-  interrupted in-flight request, stop rather than risk overlapping work on
-  llama.cpp. Run only one SignalFeed instance per model server.
+  lock prevents a second worker from sharing the same data directory. As of
+  [#1](https://github.com/ChristianKuehnel/SignalFeed/issues/1), if an interrupted
+  request may still be running, pause model evaluation across restarts rather
+  than stopping the whole worker. Polling and publication continue. To resume,
+  stop the worker, verify that the previous inference is no longer running, run
+  `signalfeed resume-model --backend-idle` with the same data directory, and
+  restart the worker. Run only one SignalFeed instance per model server.
 - Poll every 30 minutes by default. After passing relevance filtering, publish
   urgent items as soon as they are classified. An item is urgent only if the source
   describes a concrete impact now or within 24 hours (e.g. a closure, strike,
@@ -52,3 +56,8 @@ This plan records the agreed first delivery. Where it differs from the original
    from the actual llama.cpp server, subscribe to both feeds in Nextcloud News,
    and confirm feed updates in an iOS client. Nextcloud's own polling interval
    and iOS sync add latency; urgent RSS publication is not a push notification.
+
+   **Status:** The operator confirmed that SignalFeed works in their setup;
+   filter rules still need tuning. The full acceptance sequence with rootless
+   Podman, llama.cpp, both feeds in Nextcloud News, and iOS was not separately
+   confirmed.
