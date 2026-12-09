@@ -312,6 +312,13 @@ class Database:
         for row in self._conn.execute(query, params):
             yield self._row(row)
 
+    def drop_unpublished_urgency(self, dedup_key: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE articles SET urgent=0 WHERE dedup_key=? AND published_at_feed IS NULL",
+                (dedup_key,),
+            )
+
     def publish(self, dedup_key: str, published_at_feed: datetime, target_feed: str) -> None:
         with self._conn:
             self._conn.execute(

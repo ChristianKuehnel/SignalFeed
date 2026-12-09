@@ -40,6 +40,8 @@ sources:
     # Must match a key under global_config.feeds.
     target_feed: "curated_news"
     fetch_full_text: false
+    # Opt in only for sources trusted to trigger immediate publication.
+    allow_urgent: false
     # The source URL's hostname is allowed for both request types.
     # Add other public hostnames only if this source needs them.
     allowed_feed_hosts: []
