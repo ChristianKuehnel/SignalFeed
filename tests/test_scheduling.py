@@ -94,6 +94,7 @@ def test_disconnect_pauses_only_model_and_survives_restart(settings, app_config,
     wall = datetime(2026, 12, 2, 5, 59, tzinfo=timezone.utc)
     elapsed = 0
     settings = replace(settings, source_request_delay_seconds=0)
+    app_config.sources[0].allow_urgent = True
     settings.config_path.write_text(app_config.model_dump_json())
     monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _tz: wall)}))
     monkeypatch.setattr(cli, "monotonic", lambda: elapsed)

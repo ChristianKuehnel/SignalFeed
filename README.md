@@ -86,6 +86,11 @@ Feed polling and the daily digest continue while the model is busy. The digest
 only includes articles evaluated by publication time; late results wait for
 the next digest unless urgent.
 
+Immediate publication is disabled by default. Set `allow_urgent: true` only
+on sources you trust to trigger it. Without this opt-in, eligible articles go
+to the digest even if the model considers them urgent. Model judgments and
+summaries can still be influenced by source content.
+
 Invalid model replies are retried per article, up to three invalid replies
 total, without blocking other articles. Deferred articles remain queued
 within the configured retention window, even if they disappear from the

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 from xml.etree import ElementTree
 
 import httpx
+import pytest
 import respx
 
 from conftest import ARTICLE_HTML, FakeLLM, RSS_FEED, ev
@@ -15,7 +17,7 @@ from signalfeed.llm import LLMError, LLMRequestUncertain, OpenAICompatibleClient
 from signalfeed.pipeline import CycleSummary, Pipeline
 
 
-def feed_config(fetch_full_text=False):
+def feed_config(fetch_full_text=False, *, allow_urgent=False):
     return AppConfig.model_validate(
         {
             "global_config": {
@@ -34,6 +36,7 @@ def feed_config(fetch_full_text=False):
                     "id": "src", "name": "Source",
                     "url": "https://news.example.com/rss", "type": "rss",
                     "target_feed": "makro", "fetch_full_text": fetch_full_text,
+                    "allow_urgent": allow_urgent,
                     "exclude_title_patterns": ["\\[heise\\+\\]"],
                     "prompt": "source prompt",
                 }
@@ -65,12 +68,14 @@ def test_first_cycle_registers_excludes_and_evaluates(settings, db, http, clock)
     assert summary.failed == 0
     # excluded item is never stored
     assert not db.article_exists(third_dedup(config))
-    # prompt composition: base system + source prompt + title + teaser
+    # Operator instructions and article data go to separate message roles.
     sys_prompt, user_prompt = llm.calls[0]
     assert sys_prompt.startswith("base prompt\n")
-    assert "source prompt" in user_prompt
-    assert "Article one" in user_prompt
-    assert "Teaser one" in user_prompt
+    assert "source prompt" in sys_prompt
+    assert "source prompt" not in user_prompt
+    article = json.loads(user_prompt)
+    assert article["title"] == "Article one"
+    assert article["text"] == "Teaser one"
 
 
 def test_restart_does_not_reinvoke_model(settings, db, http, clock):
@@ -95,7 +100,7 @@ def test_restart_does_not_reinvoke_model(settings, db, http, clock):
 def test_urgent_published_immediately_standard_waits_for_next_slot(
     settings, db, http, clock
 ):
-    config = feed_config()
+    config = feed_config(allow_urgent=True)
     # Cycle 1 at 12:00 UTC (13:00 Madrid) -> digest slot is due, both publish.
     first = FakeLLM([ev(urgent=False, score=8), ev(urgent=True, score=9)])
     with respx.mock:
@@ -140,6 +145,34 @@ def test_urgent_published_immediately_standard_waits_for_next_slot(
         s4 = make(settings, config, db, fourth, http, clock).run_cycle()
     assert db.published_at_feed_of(four.dedup_key) is not None
     assert s4.digest_published >= 1
+
+
+@pytest.mark.parametrize("previously_allowed", [False, True])
+def test_urgent_output_waits_for_digest_without_permission(
+    settings, db, http, clock, previously_allowed,
+):
+    source = feed_config(allow_urgent=previously_allowed).sources[0]
+    with respx.mock:
+        respx.get(source.url).respond(200, content=RSS_FEED)
+        pipeline = make(settings, feed_config(allow_urgent=previously_allowed), db,
+                        FakeLLM([ev(title="Pending", urgent=True)]), http, clock)
+        summary = pipeline.collect()
+    assert pipeline.evaluate_next(summary)
+    db.set_state("digest_date:makro", clock().date().isoformat())
+
+    # The current configuration has no opt-in, including for previously queued items.
+    publisher = make(settings, feed_config(), db, FakeLLM([]), http, clock)
+    publisher.publish(summary)
+    path = settings.output_dir / "feed_makro.xml"
+    assert not ElementTree.parse(path).findall("./channel/item")
+    assert summary.urgent_published == 0
+
+    clock.advance(days=1)
+    publisher.publish(summary)
+    article, = ElementTree.parse(path).findall("./channel/item")
+    assert article.findtext("title") == "Pending · Source"
+    assert article.find("category") is None
+    assert summary.digest_published == 1
 
 
 def test_restart_before_todays_digest_catches_up_the_first_missed_slot(settings, db, http, clock):
@@ -273,7 +306,7 @@ def test_interrupted_model_is_reported_without_continuing_evaluation(settings, d
 
 def test_invalid_output_exhausts_only_one_articles_retry_budget(settings, db, http, clock):
     llm = FakeLLM([LLMError("private output"), ev(urgent=True), LLMError("bad"), LLMError("bad")])
-    config = feed_config()
+    config = feed_config(allow_urgent=True)
     pipeline = make(settings, config, db, llm, http, clock)
     with respx.mock:
         respx.get(config.sources[0].url).respond(200, content=RSS_FEED)
@@ -292,7 +325,7 @@ def test_invalid_output_exhausts_only_one_articles_retry_budget(settings, db, ht
 
 
 def test_failed_rss_write_keeps_previous_file_and_retries(settings, db, http, clock, monkeypatch):
-    config = feed_config()
+    config = feed_config(allow_urgent=True)
     llm = FakeLLM([ev(urgent=True), ev(keep=False)])
     pipeline = make(settings, config, db, llm, http, clock)
     pipeline.publish(CycleSummary())
@@ -323,7 +356,7 @@ def test_failed_rss_write_keeps_previous_file_and_retries(settings, db, http, cl
 
 
 def test_http_500_backoff_recovers_without_duplicate_items(settings, db, http, clock):
-    config = feed_config()
+    config = feed_config(allow_urgent=True)
     calls = []
 
     def respond(request):
@@ -362,7 +395,7 @@ def test_http_500_backoff_recovers_without_duplicate_items(settings, db, http, c
 
 def test_prolonged_model_outage_caps_backoff_and_preserves_rss(settings, db, http, clock):
     settings = replace(settings, source_request_delay_seconds=0)
-    config = feed_config()
+    config = feed_config(allow_urgent=True)
     calls = []
     outage = True
     rss_path = settings.output_dir / "feed_makro.xml"
@@ -441,7 +474,7 @@ def test_low_score_does_not_publish_even_if_marked_urgent(settings, db, http, cl
     llm = FakeLLM([ev(score=4, urgent=True), ev(score=8, urgent=True)])
     with respx.mock:
         respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
-        summary = make(settings, feed_config(), db, llm, http, clock).run_cycle()
+        summary = make(settings, feed_config(allow_urgent=True), db, llm, http, clock).run_cycle()
     assert summary.urgent_published == 1
     assert summary.digest_published == 0
     rss = (settings.output_dir / "feed_makro.xml").read_text()

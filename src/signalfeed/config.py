@@ -49,6 +49,7 @@ class SourceDefinition(BaseModel):
     type: Literal["rss", "atom", "scraper_or_rss_bridge"] = "rss"
     target_feed: str
     fetch_full_text: bool = False
+    allow_urgent: bool = False
     allowed_feed_hosts: list[str] = Field(default_factory=list)
     allowed_article_hosts: list[str] = Field(default_factory=list)
     exclude_title_patterns: list[str] = Field(default_factory=list)
