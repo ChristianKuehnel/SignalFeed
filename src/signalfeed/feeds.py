@@ -161,8 +161,9 @@ def items_from_source(
         link = _link(entry)
         if not title or not link:
             continue
-        link = urljoin(base, link)
-        if not _is_https(link):
+        try:
+            link = _resolve_https_url(link, base)
+        except SourceError:
             continue
         guid = _guid(entry)
         items.append(
@@ -182,25 +183,31 @@ def items_from_source(
     return items
 
 
-def _is_https(url: str) -> bool:
+def _resolve_https_url(url: str, base: str | None = None) -> str:
     try:
+        if base is not None:
+            url = urljoin(base, url)
         parts = urlsplit(url)
-        return parts.scheme == "https" and bool(parts.hostname) and parts.username is None
-    except ValueError:
-        return False
+        port = parts.port
+        parsed = httpx.URL(url)
+        if (parts.scheme == "https" and parts.hostname and parts.username is None
+                and (port is None or port > 0) and parsed.scheme == "https" and parsed.host):
+            return url
+    except (ValueError, httpx.InvalidURL):
+        pass
+    raise SourceError("invalid HTTPS URL")
 
 
 def _download(
     client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None,
 ) -> tuple[bytes, str]:
+    url = _resolve_https_url(url)
     for _ in range(6):
-        if not _is_https(url):
-            raise SourceError("source and article requests require HTTPS")
         pace = pacer.request(url) if pacer else nullcontext()
         with pace, client.stream("GET", url, headers={"User-Agent": user_agent},
                                  follow_redirects=False) as response:
             if response.is_redirect and response.headers.get("location"):
-                url = urljoin(str(response.url), response.headers["location"])
+                url = _resolve_https_url(response.headers["location"], str(response.url))
                 continue
             response.raise_for_status()
             body = bytearray()
