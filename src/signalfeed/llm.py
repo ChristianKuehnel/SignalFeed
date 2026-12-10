@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from enum import Enum
 from typing import Protocol
 
 import httpx
@@ -21,6 +22,27 @@ class LLMEvaluation(BaseModel):
 
 class LLMError(Exception):
     """Raised when the model is unreachable or produced unusable output."""
+
+
+class OutputProblem(Enum):
+    API_JSON = "API-Antwort ist kein lesbares JSON"
+    API_SHAPE = "Unerwartete Struktur der API-Antwort"
+    NO_TEXT = "Modellantwort enthält keinen Text"
+    NO_OBJECT = "Modellantwort enthält kein vollständiges JSON-Objekt"
+    INVALID_JSON = "Modellantwort enthält ungültiges oder nicht lesbares JSON"
+    SCHEMA = "Modellantwort entspricht nicht dem Bewertungsschema"
+    TOKEN_LIMIT = "Modellantwort wegen Tokenlimit abgeschnitten"
+    REFUSAL = "Modell hat die Antwort verweigert"
+    CONTENT_FILTER = "Modellantwort wurde vom Inhaltsfilter gestoppt"
+
+
+class LLMOutputError(LLMError):
+    """Unusable response with a fixed reason and optional schema diagnostics."""
+
+    def __init__(self, problem: OutputProblem, schema_issues: tuple[str, ...] = ()):
+        super().__init__(problem.value)
+        self.problem = problem
+        self.schema_issues = schema_issues
 
 
 class LLMRequestUncertain(LLMError):
@@ -65,29 +87,36 @@ def _first_balanced_object(text: str) -> str | None:
     return None
 
 
-def parse_evaluation(raw: str) -> LLMEvaluation:
+def parse_evaluation(raw: object) -> LLMEvaluation:
     """Parse a model reply into a validated evaluation.
 
     Tolerates markdown code fences and surrounding prose by locating the
     first balanced JSON object in the reply.
     """
     if not isinstance(raw, str):
-        raise LLMError("model reply has no text content")
+        raise LLMOutputError(OutputProblem.NO_TEXT)
     text = raw.strip()
+    if not text:
+        raise LLMOutputError(OutputProblem.NO_TEXT)
     fenced = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
     if fenced:
         text = fenced.group(1).strip()
     candidate = _first_balanced_object(text)
     if candidate is None:
-        raise LLMError("model reply contains no JSON object")
+        raise LLMOutputError(OutputProblem.NO_OBJECT)
     try:
         payload = json.loads(candidate)
-    except json.JSONDecodeError:
-        raise LLMError("model reply is not valid JSON") from None
+    except (ValueError, RecursionError):
+        raise LLMOutputError(OutputProblem.INVALID_JSON) from None
     try:
         return LLMEvaluation.model_validate(payload, strict=True)
-    except ValidationError:
-        raise LLMError("model reply failed schema validation") from None
+    except ValidationError as exc:
+        issues = tuple(
+            f"{error['loc'][0]}:{error['type']}"
+            for error in exc.errors(include_input=False, include_context=False, include_url=False)
+            if error["loc"] and error["loc"][0] in LLMEvaluation.model_fields
+        )
+        raise LLMOutputError(OutputProblem.SCHEMA, issues) from None
 
 
 class LLMClient(Protocol):
@@ -180,7 +209,24 @@ class OpenAICompatibleClient:
             ) from exc
         try:
             payload = resp.json()
-            raw = payload["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise LLMError("unexpected model response shape") from None
-        return parse_evaluation(raw)
+        except (ValueError, RecursionError):
+            raise LLMOutputError(OutputProblem.API_JSON) from None
+        try:
+            choice = payload["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError):
+            raise LLMOutputError(OutputProblem.API_SHAPE) from None
+        if not isinstance(message, dict):
+            raise LLMOutputError(OutputProblem.API_SHAPE)
+        try:
+            return parse_evaluation(message.get("content"))
+        except LLMOutputError:
+            finish = choice.get("finish_reason")
+            refusal = message.get("refusal")
+            if finish == "length":
+                raise LLMOutputError(OutputProblem.TOKEN_LIMIT) from None
+            if finish == "content_filter":
+                raise LLMOutputError(OutputProblem.CONTENT_FILTER) from None
+            if isinstance(refusal, str) and refusal.strip():
+                raise LLMOutputError(OutputProblem.REFUSAL) from None
+            raise

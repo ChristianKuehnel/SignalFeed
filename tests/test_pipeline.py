@@ -304,6 +304,34 @@ def test_interrupted_model_is_reported_without_continuing_evaluation(settings, d
     assert "Verarbeitung angehalten" in report.findtext("description")
 
 
+def test_model_errors_are_distinguished_in_rss_and_logs(settings, db, http, clock, caplog):
+    with respx.mock, httpx.Client() as model_http:
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        respx.post("https://llm.test/v1/chat/completions").side_effect = [
+            httpx.Response(200, json={"choices": [{
+                "message": {"content": '{"keep": false, "score": "private value"}'},
+            }]}),
+            httpx.Response(200, json={"choices": [{
+                "message": {"content": '{"private reply'}, "finish_reason": "length",
+            }]}),
+        ]
+        llm = OpenAICompatibleClient("https://llm.test/v1", "model", http_client=model_http)
+        assert make(settings, feed_config(), db, llm, http, clock).run_cycle().failed == 2
+
+    report, = error_reports(settings)
+    body = report.findtext("description")
+    assert (
+        "1× Quelle src – Modellbewertung: Modellantwort entspricht nicht dem Bewertungsschema"
+        in body
+    )
+    assert "1× Quelle src – Modellbewertung: Modellantwort wegen Tokenlimit abgeschnitten" in body
+    assert "source src" in caplog.text
+    assert "score:int_type" in caplog.text
+    assert "score:int_type" not in body
+    assert "private" not in body
+    assert "private" not in caplog.text
+
+
 def test_invalid_output_exhausts_only_one_articles_retry_budget(settings, db, http, clock):
     llm = FakeLLM([LLMError("private output"), ev(urgent=True), LLMError("bad"), LLMError("bad")])
     config = feed_config(allow_urgent=True)

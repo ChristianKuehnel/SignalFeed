@@ -22,7 +22,7 @@ from .feeds import (
     fetch_full_text,
     items_from_source,
 )
-from .llm import LLMBackendError, LLMClient, LLMError, LLMRequestUncertain
+from .llm import LLMBackendError, LLMClient, LLMError, LLMOutputError, LLMRequestUncertain
 from .publisher import build_rss, write_atomic
 
 log = logging.getLogger("signalfeed")
@@ -66,8 +66,15 @@ def _digest_date(now: datetime, settings: Settings) -> date:
 def _error_reason(exc: Exception) -> str:
     # Raw HTTP errors can include private URLs, and model errors can include response data.
     cause = exc.__cause__ or exc
+    if isinstance(exc, LLMOutputError):
+        return exc.problem.value
     if isinstance(exc, LLMRequestUncertain):
-        return "Anfrage möglicherweise noch aktiv; Verarbeitung angehalten"
+        message = "Anfrage möglicherweise noch aktiv; Verarbeitung angehalten"
+        if isinstance(cause, httpx.HTTPStatusError):
+            return f"{message} (HTTP {cause.response.status_code})"
+        if isinstance(cause, httpx.RequestError):
+            return f"{message} ({type(cause).__name__})"
+        return message
     if isinstance(cause, httpx.HTTPStatusError):
         return f"HTTP {cause.response.status_code}"
     if isinstance(exc, SourceError):
@@ -321,13 +328,19 @@ class Pipeline:
             )
             summary.failed += 1
             summary.errors.append(f"{item.dedup_key[:12]}: {reason}")
+            detail = _error_reason(exc)
             self.db.record_errors([(
-                item.target_feed, _error_message(item.source_id, "Modellbewertung", _error_reason(exc))
+                item.target_feed, _error_message(item.source_id, "Modellbewertung", detail)
             )])
+            if isinstance(exc, LLMOutputError) and exc.schema_issues:
+                detail += f" ({', '.join(exc.schema_issues)})"
+            if reason == "invalid_output":
+                detail += f"; invalid reply {invalid_attempts}/{_INVALID_ATTEMPT_LIMIT}"
             action = ("blocked pending backend confirmation" if uncertain else
                       f"deferred until {next_attempt.isoformat()}" if next_attempt else
                       "retry limit reached")
-            log.warning("model evaluation %s: %s (%s)", item.dedup_key[:12], action, reason)
+            log.warning("model evaluation %s (source %s): %s (%s): %s",
+                        item.dedup_key[:12], item.source_id, action, reason, detail)
             return 0
 
         if retry_count is not None:
