@@ -105,6 +105,12 @@ published together at the end of the run if the slot is due. New failures
 after a report has been published wait for the next slot, even across a
 restart. No report is added when there are no failures.
 
+For the Podman setup above, run `podman logs --since 24h signalfeed` to see
+individual failures and their retry status. RSS groups model failures by
+source and cause (for example, truncated output or invalid JSON); the logs
+also name fields that failed validation, without including their values,
+article content, or raw model replies.
+
 `/health` only checks HTTP availability. The worker writes `status.json`
 alongside the RSS files, and the built-in server exposes it at `/status.json`.
 If you use a separate read-only file server, serve that file from the same

@@ -3,11 +3,15 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from unittest.mock import patch
 
 import httpx
 import pytest
 
-from signalfeed.llm import LLMError, LLMRequestUncertain, OpenAICompatibleClient, parse_evaluation
+from signalfeed.llm import (
+    LLMError, LLMOutputError, LLMRequestUncertain, OpenAICompatibleClient, OutputProblem,
+    parse_evaluation,
+)
 
 
 def test_parse_plain_json():
@@ -39,8 +43,17 @@ def test_parse_invalid_schema_raises():
 
 @pytest.mark.parametrize("score", ["0", '"8"', "true"])
 def test_parse_does_not_coerce_score(score):
-    with pytest.raises(LLMError, match="schema validation"):
+    with pytest.raises(LLMOutputError) as error:
         parse_evaluation(f'{{"keep": false, "score": {score}}}')
+    assert error.value.problem is OutputProblem.SCHEMA
+    assert error.value.schema_issues[0].startswith("score:")
+
+
+def test_excessively_nested_json_is_an_invalid_reply():
+    with patch("signalfeed.llm.json.loads", side_effect=RecursionError):
+        with pytest.raises(LLMOutputError) as error:
+            parse_evaluation('{"extra":[0]}')
+    assert error.value.problem is OutputProblem.INVALID_JSON
 
 
 def test_client_can_request_json_schema(respx_mock):
@@ -80,11 +93,23 @@ def test_client_handles_error_status(respx_mock):
         client.evaluate("sys", "usr")
 
 
-def test_client_handles_bad_shape(respx_mock):
-    respx_mock.post("http://llm.test/v1/chat/completions").respond(200, json={"unexpected": 1})
-    client = OpenAICompatibleClient("http://llm.test/v1", "model")
-    with pytest.raises(LLMError):
-        client.evaluate("sys", "usr")
+@pytest.mark.parametrize(("body", "problem"), [
+    (b"<html>Error</html>", OutputProblem.API_JSON),
+    (b'{"unexpected": 1}', OutputProblem.API_SHAPE),
+    (b'{"choices":[{"message":{"content":null}}]}', OutputProblem.NO_TEXT),
+    (b'{"choices":[{"message":{"content":"{"},"finish_reason":"length"}]}',
+     OutputProblem.TOKEN_LIMIT),
+    (b'{"choices":[{"message":{"refusal":"private reply"}}]}', OutputProblem.REFUSAL),
+    (b'{"choices":[{"message":{},"finish_reason":"content_filter"}]}',
+     OutputProblem.CONTENT_FILTER),
+])
+def test_client_classifies_bad_responses(respx_mock, body, problem):
+    respx_mock.post("http://llm.test/v1/chat/completions").respond(200, content=body)
+    with httpx.Client() as http:
+        client = OpenAICompatibleClient("http://llm.test/v1", "model", http_client=http)
+        with pytest.raises(LLMOutputError) as error:
+            client.evaluate("sys", "usr")
+    assert error.value.problem is problem
 
 
 def test_model_requests_never_overlap():
