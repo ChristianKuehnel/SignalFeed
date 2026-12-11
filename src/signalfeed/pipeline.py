@@ -12,10 +12,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import __version__
 from .config import AppConfig, Settings
 from .db import Database
+from .fetch_transport import FetchConnectionBlocked
 from .feeds import (
     FeedItem,
+    FetchPolicyError,
     RequestPacer,
     SourceError,
     fetch_feed,
@@ -69,12 +72,18 @@ def _error_reason(exc: Exception) -> str:
     if isinstance(exc, LLMOutputError):
         return exc.problem.value
     if isinstance(exc, LLMRequestUncertain):
-        message = "Anfrage möglicherweise noch aktiv; Verarbeitung angehalten"
+        message = "Schutzstopp: Modellanfrage möglicherweise noch aktiv; Verarbeitung angehalten"
         if isinstance(cause, httpx.HTTPStatusError):
-            return f"{message} (HTTP {cause.response.status_code})"
-        if isinstance(cause, httpx.RequestError):
-            return f"{message} ({type(cause).__name__})"
-        return message
+            message += f" (HTTP {cause.response.status_code})"
+        elif isinstance(cause, httpx.RequestError):
+            message += f" ({type(cause).__name__})"
+        return (
+            f"{message}. Worker stoppen und am Modellserver bestätigen, dass keine Anfrage "
+            "mehr läuft. Dann mit demselben DATA_DIR `signalfeed resume-model --backend-idle` "
+            "ausführen und den Worker neu starten."
+        )
+    if isinstance(exc, (FetchPolicyError, FetchConnectionBlocked)):
+        return f"Sicherheitsblockade: {exc}"
     if isinstance(cause, httpx.HTTPStatusError):
         return f"HTTP {cause.response.status_code}"
     if isinstance(exc, SourceError):
@@ -83,7 +92,16 @@ def _error_reason(exc: Exception) -> str:
 
 
 def _error_message(source_id: str, stage: str, reason: str) -> str:
-    return " ".join(f"Quelle {source_id} – {stage}: {reason}".split())
+    message = f"Quelle {source_id} – {stage}: {reason} (SignalFeed v{__version__})"
+    return " ".join(message.split())
+
+
+def _fetch_block_report(
+    source_id: str, target_feed: str, stage: str, exc: FetchPolicyError | FetchConnectionBlocked,
+) -> tuple[str, str]:
+    message = _error_message(source_id, stage, _error_reason(exc))
+    log.warning("%s", message)
+    return target_feed, message
 
 
 def _build_user_prompt(item: FeedItem, text: str) -> str:
@@ -148,17 +166,23 @@ class Pipeline:
                 errors.extend((feed_key, message) for feed_key in feed_names)
                 continue
             patterns = self.filters.get(source.id, [])
+
+            def report_link_block(exc: FetchPolicyError) -> None:
+                errors.append(_fetch_block_report(
+                    source.id, source.target_feed, "Artikellink (Artikel übersprungen)", exc,
+                ))
+
             try:
                 raw, feed_url = fetch_feed(self.http, source, self.settings.user_agent, self.pacer)
-                items = items_from_source(source, raw, patterns, feed_url)
+                items = items_from_source(source, raw, patterns, feed_url,
+                                         on_blocked=report_link_block)
             except (SourceError, httpx.HTTPError) as exc:
                 polls[source.target_feed]["failed"] += 1
                 reason = _error_reason(exc)
                 summary.errors.append(f"source {source.id}: {reason}")
-                errors.append((
-                    source.target_feed, _error_message(source.id, "Feed-Abruf", reason)
-                ))
-                log.warning("source %s failed: %s", source.id, reason)
+                message = _error_message(source.id, "Feed-Abruf", reason)
+                errors.append((source.target_feed, message))
+                log.warning("%s", message)
                 continue
 
             summary.sources += 1
@@ -277,7 +301,13 @@ class Pipeline:
         source = self.sources[item.source_id, item.target_feed]
         text = item.summary
         if source.fetch_full_text:
-            full = fetch_full_text(self.http, source, item.link, self.settings.user_agent, self.pacer)
+            def report_full_text_block(exc: FetchPolicyError | FetchConnectionBlocked) -> None:
+                self.db.record_errors([_fetch_block_report(
+                    item.source_id, item.target_feed, "Volltextabruf (Feed-Teaser verwendet)", exc,
+                )])
+
+            full = fetch_full_text(self.http, source, item.link, self.settings.user_agent,
+                                   self.pacer, on_blocked=report_full_text_block)
             if full:
                 text = full
         if self.stopping():

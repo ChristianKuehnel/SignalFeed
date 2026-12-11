@@ -10,6 +10,7 @@ import pytest
 import respx
 
 from conftest import ARTICLE_HTML, FakeLLM, RSS_FEED, ev
+from signalfeed import __version__
 from signalfeed.config import AppConfig, FeedDefinition, SourceDefinition
 from signalfeed.db import Database
 from signalfeed.feeds import items_from_source
@@ -261,8 +262,8 @@ def test_daily_error_report_aggregates_cycle_and_survives_restart(settings, db, 
         first_guid = report.findtext("guid")
         assert report.findtext("title") == "SignalFeed: Verarbeitungsfehler (3)"
         body = report.findtext("description")
-        assert "2× Quelle src – Modellbewertung" in body
-        assert "1× Quelle offline – Feed-Abruf: HTTP 503" in body
+        assert f"2× Quelle src – Modellbewertung: LLMError (SignalFeed v{__version__})" in body
+        assert f"1× Quelle offline – Feed-Abruf: HTTP 503 (SignalFeed v{__version__})" in body
         assert "private" not in body
         assert not error_reports(settings, "other.xml")
 
@@ -301,7 +302,43 @@ def test_interrupted_model_is_reported_without_continuing_evaluation(settings, d
 
     assert len(llm.calls) == 1
     report, = error_reports(settings)
-    assert "Verarbeitung angehalten" in report.findtext("description")
+    body = report.findtext("description")
+    assert "Schutzstopp:" in body
+    assert "Verarbeitung angehalten" in body
+    assert "signalfeed resume-model --backend-idle" in body
+
+
+def test_fetch_blocks_show_the_right_config_action(settings, db, http, clock, caplog):
+    config = feed_config(fetch_full_text=True)
+    config.sources.append(config.sources[0].model_copy(update={
+        "id": "redirected", "url": "https://redirected.example/rss",
+    }))
+    llm = FakeLLM([ev(), ev()])
+    with respx.mock:
+        respx.get("https://redirected.example/rss").respond(301, headers={
+            "Location": "https://feeds.publisher.example/feed?token=private",
+        })
+        respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
+        respx.get("https://news.example.com/a/one").respond(301, headers={
+            "Location": "https://articles.publisher.example/story?token=private",
+        })
+        respx.get("https://news.example.com/a/two").respond(403)
+        pipeline = make(settings, config, db, llm, http, clock)
+        assert pipeline.run_cycle().evaluated == 2
+        assert pipeline.progress()["feeds"]["makro"]["last_poll"]["failed"] == 1
+
+    report, = error_reports(settings)
+    body = report.findtext("description")
+    assert "Quelle redirected – Feed-Abruf: Sicherheitsblockade:" in body
+    assert "feeds.publisher.example" in body
+    assert "allowed_feed_hosts" in body
+    assert "Quelle src – Volltextabruf (Feed-Teaser verwendet): Sicherheitsblockade:" in body
+    assert "articles.publisher.example" in body
+    assert "allowed_article_hosts" in body
+    assert "allowed_article_hosts" in caplog.text
+    assert "private" not in body
+    assert "private" not in caplog.text
+    assert "Teaser one" in {json.loads(user)["text"] for _, user in llm.calls}
 
 
 def test_model_errors_are_distinguished_in_rss_and_logs(settings, db, http, clock, caplog):

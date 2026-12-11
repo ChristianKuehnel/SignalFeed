@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+from ssl import SSLCertVerificationError
 from time import monotonic
 from typing import NoReturn
 
@@ -14,6 +15,14 @@ import httpx
 _IPV6_TRANSITION_NETWORKS = tuple(
     ipaddress.IPv6Network(prefix) for prefix in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16")
 )
+
+
+class _NoPublicAddress(httpcore.ConnectError):
+    """DNS resolved, but no address passed the public network policy."""
+
+
+class FetchConnectionBlocked(httpx.ConnectError):
+    """Connection denied with a diagnostic safe to publish in RSS."""
 
 
 def _is_public_address(host: str) -> bool:
@@ -37,7 +46,7 @@ class PublicNetworkBackend(httpcore.SyncBackend):
             raise httpcore.ConnectError("could not resolve fetch host") from exc
 
         addresses = dict.fromkeys(record[4][0] for record in records)
-        failure = httpcore.ConnectError("fetch host has no public address")
+        failure = _NoPublicAddress("fetch host has no public address")
         for address in addresses:
             if not _is_public_address(address):
                 continue
@@ -62,6 +71,20 @@ _HTTP_ERRORS = (
 
 
 def _raise_http_error(error: Exception, request: httpx.Request) -> NoReturn:
+    if isinstance(error, _NoPublicAddress):
+        raise FetchConnectionBlocked(
+            "Der Host hat keine zulässige öffentliche IP-Adresse. Prüfe DNS und Feed-URL; "
+            "verwende einen öffentlich erreichbaren HTTPS-Endpunkt.",
+            request=request,
+        ) from error
+    if isinstance(error, httpcore.ConnectError) and isinstance(
+        error.__cause__, SSLCertVerificationError
+    ):
+        raise FetchConnectionBlocked(
+            "Das TLS-Zertifikat konnte nicht geprüft werden. Prüfe den Hostnamen und "
+            "die Zertifikatskette des HTTPS-Servers.",
+            request=request,
+        ) from error
     for core_type, httpx_type in _HTTP_ERRORS:
         if isinstance(error, core_type):
             raise httpx_type(str(error), request=request) from error

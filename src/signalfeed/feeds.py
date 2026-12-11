@@ -12,19 +12,24 @@ from io import BytesIO
 from ipaddress import ip_address
 from threading import Lock
 from time import monotonic, sleep
-from typing import Iterable
+from typing import Callable, Iterable
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import httpx
 
 from .config import SourceDefinition
+from .fetch_transport import FetchConnectionBlocked
 
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB guard per feed response
 
 
 class SourceError(Exception):
     """A single source failed; the rest of the run must continue."""
+
+
+class FetchPolicyError(SourceError):
+    """Fetch rejected with a diagnostic safe to publish in RSS."""
 
 
 class RequestPacer:
@@ -143,6 +148,8 @@ def items_from_source(
     raw: bytes,
     exclude_patterns: Iterable[re.Pattern[str]] = (),
     feed_url: str | None = None,
+    *,
+    on_blocked: Callable[[FetchPolicyError], None] | None = None,
 ) -> list[FeedItem]:
     """Parse already-downloaded feed bytes into normalized items.
 
@@ -164,7 +171,9 @@ def items_from_source(
             continue
         try:
             link = _resolve_https_url(link, base)
-        except SourceError:
+        except FetchPolicyError as exc:
+            if on_blocked is not None:
+                on_blocked(exc)
             continue
         guid = _guid(entry)
         items.append(
@@ -196,7 +205,10 @@ def _resolve_https_url(url: str, base: str | None = None) -> str:
             return url
     except (ValueError, httpx.InvalidURL):
         pass
-    raise SourceError("invalid HTTPS URL")
+    raise FetchPolicyError(
+        "Die URL ist keine gültige HTTPS-Adresse ohne Zugangsdaten. "
+        "Prüfe die Feed-Adresse, den Artikellink oder die Weiterleitung beim Anbieter."
+    )
 
 
 def _fetch_host(url: str) -> str:
@@ -209,7 +221,7 @@ def _fetch_host(url: str) -> str:
 
 def _download(
     client: httpx.Client, url: str, user_agent: str, pacer: RequestPacer | None,
-    allowed_hosts: tuple[str, ...],
+    allowed_hosts: tuple[str, ...], host_setting: str,
 ) -> tuple[bytes, str]:
     url = _resolve_https_url(url)
     for _ in range(6):
@@ -217,7 +229,16 @@ def _download(
         if not any(host == pattern or (
             pattern.startswith("*.") and host.endswith(pattern[1:])
         ) for pattern in allowed_hosts):
-            raise SourceError("fetch destination is not an allowed host for this source")
+            if re.fullmatch(r"[a-z0-9._:-]{1,253}", host):
+                raise FetchPolicyError(
+                    f"Der Zielhost {host} ist für diese Quelle nicht freigegeben. "
+                    "Prüfe den Host; wenn er zum Anbieter gehört und vertrauenswürdig ist, "
+                    f"trage ihn für diese Quelle in {host_setting} in config.yaml ein."
+                )
+            raise FetchPolicyError(
+                "Der Zielhost ist für diese Quelle nicht freigegeben. "
+                "Verwende die offizielle HTTPS-Adresse des Anbieters."
+            )
         pace = pacer.request(url) if pacer else nullcontext()
         with pace, client.stream("GET", url, headers={"User-Agent": user_agent},
                                  follow_redirects=False) as response:
@@ -229,9 +250,16 @@ def _download(
             for chunk in response.iter_bytes(chunk_size=65536):
                 body.extend(chunk)
                 if len(body) > _MAX_RESPONSE_BYTES:
-                    raise SourceError("response exceeded 5 MiB limit")
+                    raise FetchPolicyError(
+                        "Die Antwort überschreitet das Größenlimit von 5 MiB. "
+                        "Verwende einen kleineren Feed oder deaktiviere den Volltextabruf "
+                        "für diese Quelle, falls ein Artikel betroffen ist."
+                    )
             return bytes(body), str(response.url)
-    raise SourceError("too many redirects")
+    raise FetchPolicyError(
+        "Zu viele Weiterleitungen. Prüfe die Weiterleitungskette oder verwende "
+        "die direkte HTTPS-Adresse des Anbieters."
+    )
 
 
 def fetch_feed(
@@ -239,19 +267,26 @@ def fetch_feed(
     pacer: RequestPacer | None = None,
 ) -> tuple[bytes, str]:
     host = _fetch_host(_resolve_https_url(source.url))
-    return _download(client, source.url, user_agent, pacer, (host, *source.allowed_feed_hosts))
+    return _download(client, source.url, user_agent, pacer,
+                     (host, *source.allowed_feed_hosts), "allowed_feed_hosts")
 
 
 def fetch_full_text(
     client: httpx.Client, source: SourceDefinition, url: str, user_agent: str,
     pacer: RequestPacer | None = None,
+    *,
+    on_blocked: Callable[[FetchPolicyError | FetchConnectionBlocked], None] | None = None,
 ) -> str | None:
     """Extract main article text; returns None on any failure so callers can
     fall back to the feed teaser."""
     try:
         host = _fetch_host(_resolve_https_url(source.url))
         body, final_url = _download(client, url, user_agent, pacer,
-                                    (host, *source.allowed_article_hosts))
+                                    (host, *source.allowed_article_hosts), "allowed_article_hosts")
+    except (FetchPolicyError, FetchConnectionBlocked) as exc:
+        if on_blocked is not None:
+            on_blocked(exc)
+        return None
     except (httpx.HTTPError, SourceError):
         return None
     try:

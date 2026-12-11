@@ -99,7 +99,7 @@ def test_invalid_redirect_is_a_source_error_and_full_text_falls_back():
         return httpx.Response(302, headers={"Location": "https://news.example.com:65536/"})
 
     with httpx.Client(transport=httpx.MockTransport(redirect)) as client:
-        with pytest.raises(SourceError, match="invalid HTTPS URL"):
+        with pytest.raises(SourceError, match="keine gültige HTTPS-Adresse"):
             fetch_feed(client, SRC, "test")
         assert fetch_full_text(client, SRC, SRC.url, "test") is None
 
