@@ -103,7 +103,8 @@ Feed fetch and model evaluation failures are bundled into a single
 slot, with counts for repeated failures. Errors from `signalfeed once` are
 published together at the end of the run if the slot is due. New failures
 after a report has been published wait for the next slot, even across a
-restart. No report is added when there are no failures.
+restart. Each error line includes the SignalFeed version that recorded it.
+No report is added when there are no failures.
 
 For the Podman setup above, run `podman logs --since 24h signalfeed` to see
 individual failures and their retry status. RSS groups model failures by
@@ -133,6 +134,26 @@ that source. These lists accept exact hostnames or patterns such as
 use direct HTTPS connections to public IP addresses only, so private RSS
 bridges and environment-configured fetch proxies are not supported. The model
 endpoint is configured separately and can still be on a private network.
+The RSS report and service logs identify downloads blocked by these protections
+and suggest what to check or change. For blocked full-text downloads, SignalFeed
+uses the feed teaser and continues evaluating the article.
+
+### Troubleshooting
+
+Start with the stage in the RSS report: `Feed-Abruf` points to the source;
+`Modellbewertung` points to the model endpoint or its reply. If RSS itself
+stops updating, check the service logs and `/status.json` first.
+
+| What you see | What to check |
+| --- | --- |
+| `Feed-Abruf: ReadTimeout` or `ConnectError` | Check whether the feed URL responds from the worker's network. If several sources fail at once, check DNS and outbound connectivity there. `LLM_TIMEOUT_SECONDS` does not affect feed downloads. |
+| `Feed-Abruf: HTTP 403`, `404`, `429`, or `unparseable feed` | Check for a login page or publisher block (`403`), an obsolete URL (`404`), or rate limiting (`429`). For `429`, increase `SOURCE_REQUEST_DELAY_SECONDS` or poll less often with `POLL_INTERVAL_MINUTES`. For `unparseable feed`, verify the URL returns RSS or Atom rather than an HTML page. |
+| `Modellbewertung: HTTP 401` or `403` | Check `LLM_API_KEY` and whether the model server or proxy grants access to the configured endpoint. |
+| `Modellbewertung: HTTP 400` or `404` | Check the model server logs, `LLM_BASE_URL` and `LLM_MODEL`. For `400`, check whether the endpoint supports the requested response format, particularly if `LLM_JSON_SCHEMA=1` is set. |
+| Model state `backoff` or `blocked` | During `backoff`, SignalFeed retries automatically; check the model server if failures persist. For `blocked`, follow the recovery procedure above after verifying that the previous inference is no longer running. |
+| Model reply truncated, empty, or invalid | For truncation, ask for a shorter summary and check the server's output token limit. For empty output, check that the server returns text in `choices[0].message.content`. For invalid JSON or a schema error, check the field diagnostics in the logs and enable `LLM_JSON_SCHEMA=1` if supported. |
+| RSS is stale and `/status.json` shows `write_error` | Check that `OUTPUT_DIR` is writable by the container user and that it has free space. If `/status.json` is also stale, check the service logs: the same directory problem can prevent it from being updated. |
+| Logs say `config invalid, keeping previous` | Run `signalfeed check-config` with the same configuration as the worker and fix the reported error. The running service continues with its last valid configuration if it has one. |
 
 ## Development
 
