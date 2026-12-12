@@ -75,11 +75,13 @@ def test_settings_defaults_and_env(monkeypatch):
     monkeypatch.setenv("DIGEST_TIME", "08:30")
     monkeypatch.setenv("HTTP_PORT", "9090")
     monkeypatch.setenv("LLM_MODEL", "qwen")
+    monkeypatch.setenv("LLM_MAX_TOKENS", "8192")
     settings = settings_from_env()
     assert settings.poll_interval_minutes == 5
     assert settings.digest_time.hour == 8 and settings.digest_time.minute == 30
     assert settings.http_port == 9090
     assert settings.llm_model == "qwen"
+    assert settings.llm_max_tokens == 8192
     assert settings.retention_days == 7
 
 

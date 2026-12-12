@@ -40,6 +40,8 @@ oder innerhalb der nächsten 24 Stunden, nicht allein weil der Artikel aktuell
 ist. Nutze das angegebene aktuelle Datum zur Einordnung.
 Antworte als JSON mit keep (bool), score (Ganzzahl 1–10), urgent (bool),
 title_de, summary_markdown und why_it_matters (Strings).
+Gib nur das JSON-Objekt aus. Bei keep=false lass die drei Strings leer und
+setze urgent=false.
 Auch wenn keep=false gilt: Verwende mindestens score=1, niemals 0.
 """
 
@@ -362,8 +364,8 @@ class Pipeline:
             self.db.record_errors([(
                 item.target_feed, _error_message(item.source_id, "Modellbewertung", detail)
             )])
-            if isinstance(exc, LLMOutputError) and exc.schema_issues:
-                detail += f" ({', '.join(exc.schema_issues)})"
+            if isinstance(exc, LLMOutputError) and exc.details:
+                detail += f" ({', '.join(exc.details)})"
             if reason == "invalid_output":
                 detail += f"; invalid reply {invalid_attempts}/{_INVALID_ATTEMPT_LIMIT}"
             action = ("blocked pending backend confirmation" if uncertain else

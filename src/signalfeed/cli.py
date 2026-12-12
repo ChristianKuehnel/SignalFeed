@@ -76,6 +76,8 @@ class _Service:
             api_key=settings.llm_api_key,
             timeout=float(settings.llm_timeout_seconds),
             json_schema=settings.llm_json_schema,
+            max_tokens=settings.llm_max_tokens,
+            detect_context=True,
         )
         self.feed_files: dict[str, object] = {}
         self._server: FeedServer | None = None
