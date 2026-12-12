@@ -56,7 +56,13 @@ def test_once_writes_feed_file(tmp_path, monkeypatch):
 
     with respx.mock:
         respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
-        respx.post("http://llm.test/v1/chat/completions").respond(
+        respx.get("http://llm.test/props?model=default").respond(
+            200, json={"default_generation_settings": {"n_ctx": 4096}},
+        )
+        respx.post("http://llm.test/v1/chat/completions/input_tokens").respond(
+            200, json={"input_tokens": 1000},
+        )
+        completions = respx.post("http://llm.test/v1/chat/completions").respond(
             200,
             json={"choices": [{"message": {"role": "assistant",
                                            "content": json.dumps(MODEL_REPLY)}}]},
@@ -64,6 +70,7 @@ def test_once_writes_feed_file(tmp_path, monkeypatch):
         rc = main(["once"])
 
     assert rc == 0
+    assert json.loads(completions.calls.last.request.content)["max_tokens"] == 3080
     feed = tmp_path / "output" / "feed_makro.xml"
     assert feed.exists()
     body = feed.read_text()

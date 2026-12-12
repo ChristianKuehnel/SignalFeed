@@ -46,7 +46,7 @@ def test_parse_does_not_coerce_score(score):
     with pytest.raises(LLMOutputError) as error:
         parse_evaluation(f'{{"keep": false, "score": {score}}}')
     assert error.value.problem is OutputProblem.SCHEMA
-    assert error.value.schema_issues[0].startswith("score:")
+    assert error.value.details[0].startswith("score:")
 
 
 def test_excessively_nested_json_is_an_invalid_reply():
@@ -84,6 +84,57 @@ def test_client_posts_and_parses(respx_mock):
     ev = client.evaluate("sys", "usr")
     assert ev.keep is True
     assert client._client is not None
+
+
+def test_context_budget_uses_each_prompt_and_caches_server_limit(respx_mock):
+    base = "https://llm.test/proxy"
+    props = respx_mock.get(f"{base}/props?model=model").respond(
+        200, json={"default_generation_settings": {"n_ctx": 8192}},
+    )
+    counter = respx_mock.post(f"{base}/v1/chat/completions/input_tokens")
+    counter.side_effect = [
+        httpx.Response(200, json={"input_tokens": size}) for size in (7000, 100, 8000)
+    ]
+    completions = respx_mock.post(f"{base}/v1/chat/completions").respond(
+        200, json={"choices": [{"message": {"content": '{"keep":false,"score":1}'}}]},
+    )
+    with httpx.Client() as http:
+        client = OpenAICompatibleClient(f"{base}/v1", "model", api_key="key",
+                                        http_client=http, detect_context=True)
+        client.evaluate("system", "long article")
+        client.evaluate("system", "short article")
+        with pytest.raises(LLMOutputError) as error:
+            client.evaluate("system", "very long article")
+    assert error.value.problem is OutputProblem.CONTEXT_LIMIT
+    assert props.call_count == 1
+    assert props.calls.last.request.headers["Authorization"] == "Bearer key"
+    assert [json.loads(call.request.content)["max_tokens"] for call in completions.calls] == [
+        1176, 4096,
+    ]
+    assert json.loads(counter.calls[0].request.content)["messages"] == [
+        {"role": "system", "content": "system"}, {"role": "user", "content": "long article"},
+    ]
+
+
+@pytest.mark.parametrize(("props_status", "expected_limit"), [(404, 4096), (200, 3072)])
+def test_context_budget_falls_back_on_older_or_unsupported_backends(
+    respx_mock, props_status, expected_limit,
+):
+    base = "https://llm.test"
+    respx_mock.get(f"{base}/props?model=model").respond(
+        props_status, json={"default_generation_settings": {"n_ctx": 4096}},
+    )
+    if props_status == 200:
+        respx_mock.post(f"{base}/v1/chat/completions/input_tokens").respond(404)
+        respx_mock.post(f"{base}/apply-template").respond(200, json={"prompt": "formatted prompt"})
+        respx_mock.post(f"{base}/tokenize").respond(200, json={"tokens": [1] * 1008})
+    completions = respx_mock.post(f"{base}/v1/chat/completions").respond(
+        200, json={"choices": [{"message": {"content": '{"keep":false,"score":1}'}}]},
+    )
+    with httpx.Client() as http:
+        client = OpenAICompatibleClient(f"{base}/v1", "model", http_client=http, detect_context=True)
+        client.evaluate("system", "article")
+    assert json.loads(completions.calls.last.request.content)["max_tokens"] == expected_limit
 
 
 def test_client_handles_error_status(respx_mock):

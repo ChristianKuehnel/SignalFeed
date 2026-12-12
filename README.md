@@ -26,7 +26,7 @@ Copy [config.example.yaml](config.example.yaml) to `config.yaml` if you do not a
 
 The [SignalFeed container](https://github.com/ChristianKuehnel/SignalFeed/pkgs/container/signalfeed)
 is built for Linux x86-64 by GitHub Actions. No local build is needed.
-Use `:v0.2.0` to pin [version 0.2.0](https://github.com/ChristianKuehnel/SignalFeed/tree/v0.2.0),
+Use `:v0.2.2` to pin [version 0.2.2](https://github.com/ChristianKuehnel/SignalFeed/releases/tag/v0.2.2),
 `:latest` to follow `main`, or `:sha-<full-commit-sha>` to pin a specific
 main-branch build.
 
@@ -48,12 +48,12 @@ main-branch build.
 
    ```sh
    mkdir -p data output
-   podman pull ghcr.io/christiankuehnel/signalfeed:v0.2.0
+   podman pull ghcr.io/christiankuehnel/signalfeed:v0.2.2
    podman run --name signalfeed --userns=keep-id --stop-timeout 630 --env-file .env \
      -p 127.0.0.1:8080:8080 \
      -v "$PWD/config.yaml:/config/config.yaml:ro,Z" \
      -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" \
-     ghcr.io/christiankuehnel/signalfeed:v0.2.0
+     ghcr.io/christiankuehnel/signalfeed:v0.2.2
    ```
 
 3. Open `http://localhost:8080/` for the feed paths. If Nextcloud runs on
@@ -97,6 +97,16 @@ within the configured retention window, even if they disappear from the
 source feed. Set `LLM_JSON_SCHEMA=1` if your backend supports strict
 `json_schema` chat completions; otherwise the default is `json_object`.
 In both cases scores must be integers from 1 to 10.
+
+For llama.cpp, SignalFeed reads the active context window from `/props`
+and counts the tokens in the chat prompt via
+`/v1/chat/completions/input_tokens` (or `/apply-template` and `/tokenize` on
+older versions). It caps the requested output at the space left after the
+prompt and a small reserve. `LLM_MAX_TOKENS` remains the upper bound. If a
+reverse proxy does not expose these endpoints, or the backend does not
+support them, SignalFeed uses the configured limit. If a measured prompt
+leaves too little space for a useful reply, the error report suggests
+shortening the input or increasing the server's context window.
 
 Feed fetch and model evaluation failures are bundled into a single
 `SignalFeed: Verarbeitungsfehler` entry per affected feed and daily digest
@@ -151,7 +161,7 @@ stops updating, check the service logs and `/status.json` first.
 | `Modellbewertung: HTTP 401` or `403` | Check `LLM_API_KEY` and whether the model server or proxy grants access to the configured endpoint. |
 | `Modellbewertung: HTTP 400` or `404` | Check the model server logs, `LLM_BASE_URL` and `LLM_MODEL`. For `400`, check whether the endpoint supports the requested response format, particularly if `LLM_JSON_SCHEMA=1` is set. |
 | Model state `backoff` or `blocked` | During `backoff`, SignalFeed retries automatically; check the model server if failures persist. For `blocked`, follow the recovery procedure above after verifying that the previous inference is no longer running. |
-| Model reply truncated, empty, or invalid | For truncation, ask for a shorter summary and check the server's output token limit. For empty output, check that the server returns text in `choices[0].message.content`. For invalid JSON or a schema error, check the field diagnostics in the logs and enable `LLM_JSON_SCHEMA=1` if supported. |
+| Model reply truncated, empty, or invalid | For truncation, ask for a shorter summary and check `LLM_MAX_TOKENS` (default: 4096) and the model server's output and context limits. The log shows the requested limit and any token counts the server reports. Some models use part of the output budget for reasoning. For empty output, check that the server returns text in `choices[0].message.content`. For invalid JSON or a schema error, check the field diagnostics in the logs and enable `LLM_JSON_SCHEMA=1` if supported. |
 | RSS is stale and `/status.json` shows `write_error` | Check that `OUTPUT_DIR` is writable by the container user and that it has free space. If `/status.json` is also stale, check the service logs: the same directory problem can prevent it from being updated. |
 | Logs say `config invalid, keeping previous` | Run `signalfeed check-config` with the same configuration as the worker and fix the reported error. The running service continues with its last valid configuration if it has one. |
 

@@ -344,16 +344,26 @@ def test_fetch_blocks_show_the_right_config_action(settings, db, http, clock, ca
 def test_model_errors_are_distinguished_in_rss_and_logs(settings, db, http, clock, caplog):
     with respx.mock, httpx.Client() as model_http:
         respx.get("https://news.example.com/rss").respond(200, content=RSS_FEED)
-        respx.post("https://llm.test/v1/chat/completions").side_effect = [
+        route = respx.post("https://llm.test/v1/chat/completions")
+        route.side_effect = [
             httpx.Response(200, json={"choices": [{
                 "message": {"content": '{"keep": false, "score": "private value"}'},
             }]}),
-            httpx.Response(200, json={"choices": [{
-                "message": {"content": '{"private reply'}, "finish_reason": "length",
-            }]}),
+            httpx.Response(200, json={
+                "choices": [{
+                    "message": {"content": '{"private reply'}, "finish_reason": "length",
+                }],
+                "usage": {
+                    "prompt_tokens": 900, "completion_tokens": 8192,
+                    "completion_tokens_details": {"reasoning_tokens": 8100},
+                    "other_field": "private value",
+                },
+            }),
         ]
-        llm = OpenAICompatibleClient("https://llm.test/v1", "model", http_client=model_http)
+        llm = OpenAICompatibleClient("https://llm.test/v1", "model", http_client=model_http,
+                                     max_tokens=8192)
         assert make(settings, feed_config(), db, llm, http, clock).run_cycle().failed == 2
+        assert json.loads(route.calls.last.request.content)["max_tokens"] == 8192
 
     report, = error_reports(settings)
     body = report.findtext("description")
@@ -364,6 +374,10 @@ def test_model_errors_are_distinguished_in_rss_and_logs(settings, db, http, cloc
     assert "1× Quelle src – Modellbewertung: Modellantwort wegen Tokenlimit abgeschnitten" in body
     assert "source src" in caplog.text
     assert "score:int_type" in caplog.text
+    assert (
+        "max_tokens=8192, prompt_tokens=900, completion_tokens=8192, reasoning_tokens=8100"
+        in caplog.text
+    )
     assert "score:int_type" not in body
     assert "private" not in body
     assert "private" not in caplog.text
