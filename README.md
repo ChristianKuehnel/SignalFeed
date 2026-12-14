@@ -30,16 +30,18 @@ Use `:v0.2.2` to pin [version 0.2.2](https://github.com/ChristianKuehnel/SignalF
 `:latest` to follow `main`, or `:sha-<full-commit-sha>` to pin a specific
 main-branch build.
 
-1. Download the example files into your deployment directory if you don't
-   already have a `config.yaml` and `.env`:
+1. In your deployment directory, put `config.yaml` in a dedicated `config/`
+   directory and keep `.env` alongside `config/`. Download any missing example
+   files:
 
    ```sh
+   mkdir -p config
    base=https://raw.githubusercontent.com/ChristianKuehnel/SignalFeed/main
-   curl -fsSL "$base/config.example.yaml" -o config.yaml
-   curl -fsSL "$base/.env.example" -o .env
+   [ -e config/config.yaml ] || curl -fsSL "$base/config.example.yaml" -o config/config.yaml
+   [ -e .env ] || curl -fsSL "$base/.env.example" -o .env
    ```
 
-   Edit `config.yaml` as described above. In `.env`, set `LLM_BASE_URL` to the
+   Edit `config/config.yaml` as described above. In `.env`, set `LLM_BASE_URL` to the
    llama.cpp API base (ending in `/v1`), `LLM_MODEL` to its model ID, and
    `TIMEZONE` to your IANA time zone. If the private endpoint uses plain HTTP,
    set `LLM_ALLOW_HTTP=1`. For Nextcloud, optionally set `PUBLIC_BASE_URL` to
@@ -51,7 +53,7 @@ main-branch build.
    podman pull ghcr.io/christiankuehnel/signalfeed:v0.2.2
    podman run --name signalfeed --userns=keep-id --stop-timeout 630 --env-file .env \
      -p 127.0.0.1:8080:8080 \
-     -v "$PWD/config.yaml:/config/config.yaml:ro,Z" \
+     -v "$PWD/config:/config:ro,Z" \
      -v "$PWD/data:/data:Z" -v "$PWD/output:/output:Z" \
      ghcr.io/christiankuehnel/signalfeed:v0.2.2
    ```
@@ -61,6 +63,21 @@ main-branch build.
    your private network or an HTTPS reverse proxy that Nextcloud can reach.
    Subscribe in Nextcloud News, then sync your iOS client. Nextcloud's polling
    and iOS sync can add delay.
+
+For Docker, use `--mount "type=bind,src=$PWD/config,dst=/config,readonly"`
+in `docker run`. Both mounts put the file at the image's default
+`CONFIG_PATH`, `/config/config.yaml`.
+
+Mounting the directory lets SignalFeed see atomic replacements of
+`config.yaml` on the host. A file bind mount can keep pointing to the old
+file after replacement. If you're migrating from a file bind mount, put your
+existing `config.yaml` in `config/` and recreate the container once with the
+directory mount, reusing your data and output mounts.
+
+After that, a valid update to `config/config.yaml` takes effect at the start
+of the next scheduled poll without a restart. A poll already in progress
+finishes with the configuration it started with. SignalFeed logs invalid
+updates and keeps using the last valid configuration.
 
 If GHCR denies an anonymous pull, the package owner must make the package
 public in its GitHub package settings, or you can sign in with `podman login
