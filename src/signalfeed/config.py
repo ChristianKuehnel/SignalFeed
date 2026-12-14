@@ -168,6 +168,7 @@ class Settings:
     source_request_delay_seconds: int = 1
     llm_json_schema: bool = False
     llm_max_tokens: int = 4096
+    llm_disable_reasoning: bool = False
 
     @property
     def http_enabled(self) -> bool:
@@ -215,6 +216,7 @@ def settings_from_env(environ: dict[str, str] | None = None) -> Settings:
         source_request_delay_seconds=number("SOURCE_REQUEST_DELAY_SECONDS", 1, 0),
         llm_json_schema=env.get("LLM_JSON_SCHEMA") == "1",
         llm_max_tokens=number("LLM_MAX_TOKENS", 4096),
+        llm_disable_reasoning=env.get("LLM_DISABLE_REASONING") == "1",
     )
 
 
