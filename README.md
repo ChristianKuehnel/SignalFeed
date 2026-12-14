@@ -98,6 +98,11 @@ source feed. Set `LLM_JSON_SCHEMA=1` if your backend supports strict
 `json_schema` chat completions; otherwise the default is `json_object`.
 In both cases scores must be integers from 1 to 10.
 
+Set `LLM_DISABLE_REASONING=1` to request `reasoning_effort: "none"` from a
+compatible backend, such as Ollama with Qwen3.5. This leaves more of the
+output budget for the JSON reply. If the backend rejects this option, unset
+it to use the model's default behavior.
+
 For llama.cpp, SignalFeed reads the active context window from `/props`
 and counts the tokens in the chat prompt via
 `/v1/chat/completions/input_tokens` (or `/apply-template` and `/tokenize` on

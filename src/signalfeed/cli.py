@@ -78,6 +78,7 @@ class _Service:
             json_schema=settings.llm_json_schema,
             max_tokens=settings.llm_max_tokens,
             detect_context=True,
+            disable_reasoning=settings.llm_disable_reasoning,
         )
         self.feed_files: dict[str, object] = {}
         self._server: FeedServer | None = None

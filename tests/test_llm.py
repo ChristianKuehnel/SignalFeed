@@ -71,7 +71,7 @@ def test_client_can_request_json_schema(respx_mock):
 
 
 def test_client_posts_and_parses(respx_mock):
-    respx_mock.post("http://llm.test/v1/chat/completions").respond(
+    route = respx_mock.post("http://llm.test/v1/chat/completions").respond(
         200,
         json={
             "choices": [
@@ -84,6 +84,7 @@ def test_client_posts_and_parses(respx_mock):
     ev = client.evaluate("sys", "usr")
     assert ev.keep is True
     assert client._client is not None
+    assert "reasoning_effort" not in json.loads(route.calls.last.request.content)
 
 
 def test_context_budget_uses_each_prompt_and_caches_server_limit(respx_mock):

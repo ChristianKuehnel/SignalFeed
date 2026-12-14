@@ -157,12 +157,14 @@ class OpenAICompatibleClient:
         json_schema: bool = False,
         max_tokens: int = 4096,
         detect_context: bool = False,
+        disable_reasoning: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
+        self.disable_reasoning = disable_reasoning
         self._context_root = self.base_url.removesuffix("/v1") if detect_context else None
         self._context_size: int | None = None
         self._context_refresh_at = 0.0
@@ -284,6 +286,8 @@ class OpenAICompatibleClient:
             "temperature": 0.2,
             "response_format": self.response_format,
         }
+        if self.disable_reasoning:
+            body["reasoning_effort"] = "none"
         max_tokens = self._reply_budget(body, headers)
         try:
             resp = self._client.post(
